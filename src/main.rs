@@ -1,0 +1,168 @@
+mod app;
+mod env;
+mod graphics;
+mod keys;
+mod pdf;
+mod render;
+mod term;
+mod view;
+mod watch;
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Terminal PDF viewer for iTerm2 (inline images), built to work inside tmux.
+#[derive(Parser, Debug)]
+#[command(version)]
+struct Cli {
+    /// PDF file to open
+    file: PathBuf,
+    /// Start at page N (1-based)
+    #[arg(short, long, default_value_t = 1)]
+    page: usize,
+    /// Force a fixed base render DPI instead of fitting to the pane
+    #[arg(long)]
+    dpi: Option<f64>,
+    /// Disable live reload on file changes
+    #[arg(long)]
+    no_watch: bool,
+    /// Cell size in device pixels, e.g. 16x34 (overrides detection)
+    #[arg(long, value_parser = parse_cell)]
+    cell_size: Option<(f64, f64)>,
+    /// Device-pixel multiplier (2 for Retina when the terminal reports points)
+    #[arg(long)]
+    hidpi: Option<f64>,
+    /// Start with colour inversion on
+    #[arg(long)]
+    invert: bool,
+    /// Start with margin auto-crop on
+    #[arg(long)]
+    crop: bool,
+    /// Pan distance per H/J/K/L press, as a fraction of the visible area
+    #[arg(long, default_value_t = keys::DEFAULT_PAN)]
+    pan_step: f64,
+    /// Send each image as a single OSC 1337 File= sequence (iTerm2 < 3.5)
+    #[arg(long)]
+    no_multipart: bool,
+}
+
+fn parse_cell(s: &str) -> Result<(f64, f64), String> {
+    let (w, h) = s.split_once(['x', 'X']).ok_or("expected WxH, e.g. 16x34")?;
+    let w: f64 = w.trim().parse().map_err(|_| "bad width")?;
+    let h: f64 = h.trim().parse().map_err(|_| "bad height")?;
+    if w <= 0.0 || h <= 0.0 {
+        return Err("cell size must be positive".into());
+    }
+    Ok((w, h))
+}
+
+fn main() {
+    if let Err(e) = run() {
+        term::restore();
+        eprintln!("pdfview: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    if !cli.file.is_file() {
+        bail!("{}: no such file", cli.file.display());
+    }
+    if let Some(d) = cli.dpi
+        && !(1.0..=2400.0).contains(&d)
+    {
+        bail!("--dpi must be between 1 and 2400");
+    }
+
+    if !(cli.pan_step > 0.0 && cli.pan_step <= 1.0) {
+        bail!("--pan-step must be in (0, 1]");
+    }
+
+    let tmux = env::in_tmux();
+    let warning = if tmux {
+        env::passthrough_warning()
+    } else {
+        None
+    };
+
+    // Quit flag set by SIGTERM/SIGINT/SIGHUP; checked by the main loop.
+    let quit = Arc::new(AtomicBool::new(false));
+    for sig in [
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGHUP,
+    ] {
+        signal_hook::flag::register(sig, quit.clone())?;
+    }
+
+    let raster: Arc<dyn pdf::Rasterizer> = Arc::new(pdf::Poppler::new()?);
+    let snaps = Arc::new(watch::Snapshots::new()?);
+    let doc = snaps
+        .load(&cli.file, &*raster)
+        .with_context(|| format!("opening {}", cli.file.display()))
+        .inspect_err(|_| snaps.cleanup())?;
+
+    let (doc_tx, doc_rx) = std::sync::mpsc::channel();
+    let loader = watch::Loader::spawn(
+        cli.file.clone(),
+        snaps.clone(),
+        raster.clone(),
+        !cli.no_watch,
+        doc.fingerprint,
+        doc_tx,
+    )?;
+
+    let mut view = view::View::new(cli.page.saturating_sub(1).min(doc.pages.len() - 1));
+    view.invert = cli.invert;
+    view.crop = cli.crop;
+    view.fixed_dpi = cli.dpi;
+
+    let cfg = app::Config {
+        file_name: cli
+            .file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        encoder: graphics::Encoder {
+            tmux,
+            multipart: !cli.no_multipart,
+        },
+        cells: term::CellOverride {
+            cell: cli.cell_size,
+            hidpi: cli.hidpi,
+        },
+        warning,
+        pan_step: cli.pan_step,
+    };
+
+    let guard = term::Guard::enter()?;
+    let result =
+        app::App::new(cfg, doc, view, raster, loader, doc_rx, quit).and_then(|mut a| a.run());
+    drop(guard);
+    snaps.cleanup();
+    if let Some(w) = warning {
+        eprintln!("pdfview: {w}");
+    }
+    result
+}
+
+/// Opt-in debug log: `PDFVIEW_LOG=/tmp/pdfview.log pdfview file.pdf`.
+pub fn log(msg: std::fmt::Arguments) {
+    use std::io::Write;
+    if let Some(p) = std::env::var_os("PDFVIEW_LOG")
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+    {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() % 100_000)
+            .unwrap_or(0);
+        let _ = writeln!(f, "{t:>6} {msg}");
+    }
+}

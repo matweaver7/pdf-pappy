@@ -1,0 +1,18 @@
+[package]
+name = "pdfview"
+version = "0.1.0"
+edition = "2024"
+description = "Terminal PDF viewer for iTerm2 inline images, built to work inside tmux"
+license = "GPL-3.0-or-later"
+authors = ["Matthew Weaver"]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+crossterm = "0.29.0"
+lru = "0.19.2"
+notify = "9.0.0"
+notify-debouncer-mini = "0.8.0"
+png = "0.18.1"
+signal-hook = "0.4.6"
