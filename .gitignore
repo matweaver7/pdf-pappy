@@ -1,2 +1,79 @@
-/target
+# --- Rust / Cargo ---
+/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock is intentionally committed: this is a binary crate.
+
+# --- Project ---
+/docs/
+
+# --- Large / binary files ---
+# Documents
 *.pdf
+*.txt
+*.ps
+*.eps
+*.djvu
+*.epub
+# Images
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.bmp
+*.tif
+*.tiff
+*.webp
+*.heic
+*.svg
+*.ico
+# Audio / video
+*.mp3
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.wav
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.bz2
+*.xz
+*.7z
+*.rar
+*.dmg
+*.iso
+
+# --- LaTeX build artefacts (from testing live reload) ---
+*.aux
+*.log
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.out
+*.toc
+
+# --- macOS ---
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# --- Editors / IDEs ---
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.\#*
+\#*\#
+
+# --- Env / secrets ---
+.env
+.env.*
+
+# --- Debug logs ---
+pdfview.log
