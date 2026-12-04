@@ -7,6 +7,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static QUIET_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, turning a panic into `Err(message)` without restoring the
+/// terminal or printing over the screen (the panic hook stays quiet).
+pub fn catch_quietly<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    QUIET_PANIC.with(|q| q.set(true));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    QUIET_PANIC.with(|q| q.set(false));
+    r.map_err(|e| {
+        e.downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into())
+    })
+}
+
 /// Puts the terminal into viewer mode; restores it on drop, on panic, and via
 /// `restore()` from any exit path.
 pub struct Guard;
@@ -15,6 +33,11 @@ impl Guard {
     pub fn enter() -> io::Result<Guard> {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            if QUIET_PANIC.with(|q| q.get()) {
+                // Caught by `catch_quietly`: keep the terminal as it is.
+                crate::log(format_args!("isolated panic: {info}"));
+                return;
+            }
             restore();
             prev(info);
         }));
@@ -135,7 +158,7 @@ pub fn draw_help(out: &mut impl Write, g: Geometry, lines: &[(&str, &str)]) -> i
         .map(|(k, _)| k.chars().count())
         .max()
         .unwrap_or(0);
-    let mut rows: Vec<String> = vec![" pdfview — keys".into(), String::new()];
+    let mut rows: Vec<String> = vec![" pappy — keys".into(), String::new()];
     rows.extend(lines.iter().map(|(k, d)| format!("   {k:<key_w$}   {d}")));
     rows.push(String::new());
     rows.push(" press any key to return".into());
@@ -143,6 +166,84 @@ pub fn draw_help(out: &mut impl Write, g: Geometry, lines: &[(&str, &str)]) -> i
         let text: String = row.chars().take(g.cols as usize).collect();
         out.queue(cursor::MoveTo(0, i as u16))?;
         out.queue(style::Print(text))?;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineStyle {
+    Normal,
+    Selected,
+    Dim,
+}
+
+/// Outline overlay in the image area: a header row, then `lines` (already
+/// padded to the pane width). Remaining rows are blanked.
+pub fn draw_outline(
+    out: &mut impl Write,
+    g: Geometry,
+    header: &str,
+    lines: &[(String, LineStyle)],
+) -> io::Result<()> {
+    let width = g.cols as usize;
+    let pad = |s: &str| -> String {
+        let mut t: String = s.chars().take(width).collect();
+        let n = t.chars().count();
+        t.push_str(&" ".repeat(width - n));
+        t
+    };
+    out.queue(cursor::MoveTo(0, 0))?
+        .queue(style::SetAttribute(style::Attribute::Bold))?
+        .queue(style::Print(pad(header)))?
+        .queue(style::SetAttribute(style::Attribute::Reset))?;
+    for row in 1..g.image_rows() {
+        out.queue(cursor::MoveTo(0, row))?;
+        match lines.get(row as usize - 1) {
+            Some((text, st)) => {
+                let attr = match st {
+                    LineStyle::Normal => None,
+                    LineStyle::Selected => Some(style::Attribute::Reverse),
+                    LineStyle::Dim => Some(style::Attribute::Dim),
+                };
+                if let Some(a) = attr {
+                    out.queue(style::SetAttribute(a))?;
+                }
+                out.queue(style::Print(pad(text)))?;
+                if attr.is_some() {
+                    out.queue(style::SetAttribute(style::Attribute::Reset))?;
+                }
+            }
+            None => {
+                out.queue(style::Print(pad("")))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Link hint badges: `(col, row, label)`, drawn over the image.
+pub fn draw_hint_labels<'a>(
+    out: &mut impl Write,
+    labels: impl IntoIterator<Item = (u16, u16, &'a str)>,
+) -> io::Result<()> {
+    out.queue(style::SetAttribute(style::Attribute::Reverse))?
+        .queue(style::SetAttribute(style::Attribute::Bold))?;
+    for (col, row, label) in labels {
+        out.queue(cursor::MoveTo(col, row))?
+            .queue(style::Print(label))?;
+    }
+    out.queue(style::SetAttribute(style::Attribute::Reset))?;
+    Ok(())
+}
+
+/// Blank `(col, row, len)` cell runs, with the same space/U+2800 alternation as
+/// `clear_rows` so tmux always forwards the write.
+pub fn blank_cells(out: &mut impl Write, cells: &[(u16, u16, usize)]) -> io::Result<()> {
+    let braille = !BLANK_TOGGLE.fetch_xor(true, Ordering::Relaxed);
+    let blank = if braille { "\u{2800}" } else { " " };
+    for &(col, row, len) in cells {
+        out.queue(cursor::MoveTo(col, row))?;
+        out.write_all(blank.repeat(len).as_bytes())?;
     }
     Ok(())
 }

@@ -1,7 +1,11 @@
 mod app;
 mod env;
 mod graphics;
+mod hints;
+mod jumps;
 mod keys;
+mod nav;
+mod outline;
 mod pdf;
 mod render;
 mod term;
@@ -62,7 +66,7 @@ fn parse_cell(s: &str) -> Result<(f64, f64), String> {
 fn main() {
     if let Err(e) = run() {
         term::restore();
-        eprintln!("pdfview: {e:#}");
+        eprintln!("pappy: {e:#}");
         std::process::exit(1);
     }
 }
@@ -140,20 +144,21 @@ fn run() -> Result<()> {
     };
 
     let guard = term::Guard::enter()?;
+    let nav: Arc<dyn nav::NavSource> = Arc::new(nav::Lopdf);
     let result =
-        app::App::new(cfg, doc, view, raster, loader, doc_rx, quit).and_then(|mut a| a.run());
+        app::App::new(cfg, doc, view, raster, nav, loader, doc_rx, quit).and_then(|mut a| a.run());
     drop(guard);
     snaps.cleanup();
     if let Some(w) = warning {
-        eprintln!("pdfview: {w}");
+        eprintln!("pappy: {w}");
     }
     result
 }
 
-/// Opt-in debug log: `PDFVIEW_LOG=/tmp/pdfview.log pdfview file.pdf`.
+/// Opt-in debug log: `PAPPY_LOG=/tmp/pappy.log pappy file.pdf`.
 pub fn log(msg: std::fmt::Arguments) {
     use std::io::Write;
-    if let Some(p) = std::env::var_os("PDFVIEW_LOG")
+    if let Some(p) = std::env::var_os("PAPPY_LOG")
         && let Ok(mut f) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

@@ -1,4 +1,4 @@
-# pdfview
+# pdf-pappy
 
 A terminal PDF viewer for **iTerm2 on macOS**, built to work **inside tmux panes**. Pages are real inline images (iTerm2's OSC 1337 protocol), sized to the pane. Live reload is flicker-free, so it doubles as a LaTeX preview.
 
@@ -10,20 +10,20 @@ A terminal PDF viewer for **iTerm2 on macOS**, built to work **inside tmux panes
 
   ```tmux
   set -g allow-passthrough all
-  set -g focus-events on     # lets pdfview redraw after window switches / zoom
+  set -g focus-events on     # lets pappy redraw after window switches / zoom
   ```
 
 ## Build
 
 ```sh
 cargo build --release
-cp target/release/pdfview ~/.local/bin/   # or anywhere on $PATH
+cp target/release/pappy ~/.local/bin/   # or anywhere on $PATH
 ```
 
 ## Usage
 
 ```
-pdfview [OPTIONS] <FILE>
+pappy [OPTIONS] <FILE>
 
   -p, --page <N>          start at page N
       --dpi <DPI>         fixed base render DPI instead of fitting to the pane
@@ -52,6 +52,9 @@ pdfview [OPTIONS] <FILE>
 | `i` | invert colours (dark mode) |
 | `r` | rotate 90° |
 | `f` | full screen (hide status bar) |
+| `t` | table of contents: `j`/`k` move, `Enter` jumps, `Esc` closes |
+| `F` | follow a link: labels appear on visible links, type one (`Esc` cancels) |
+| `Ctrl-O` · `Ctrl-I` (`Tab`) | jump back · forward (after links, contents, `g`*N* / *N*`G`) |
 | `?` | help overlay |
 | `Ctrl-R` | reload now (reloads are automatic) |
 | `Ctrl-L` | redraw |
@@ -61,14 +64,22 @@ pdfview [OPTIONS] <FILE>
 
 Bindings follow [tdf](https://github.com/itsjunetime/tdf)'s layout.
 
+### Contents, links and jumping back
+
+`t` and `F` need the PDF's outline and link annotations; for LaTeX that means `\usepackage{hyperref}`. Without it pappy says so in the status bar.
+
+- Every jump (contents, internal link, `g`*N*, *N*`G`) puts the target heading, equation or bibliography entry at the **top of the view** and keeps your zoom. `Ctrl-O` returns to exactly where you were.
+- Internal links (`\ref`, `\cite`, …) jump within the document. `http`, `https` and `mailto` links open with macOS `open` (your default browser). Other kinds (`file:`, links to other PDFs, scripts) are shown but never opened.
+- Outline and links are re-read after every reload. Jumplist entries are kept as they are.
+
 The status bar shows `file │ message … flags page/total zoom%`. A `…` means a render is in progress; the previous frame stays on screen until it finishes.
 
 ### VimTeX
 
 ```vim
 let g:vimtex_view_method = 'general'
-let g:vimtex_view_general_viewer = 'tmux split-window -h -l 45% pdfview'
-" or just run `pdfview main.pdf` in a pane yourself — it reloads on every latexmk build
+let g:vimtex_view_general_viewer = 'tmux split-window -h -l 45% pappy'
+" or just run `pappy main.pdf` in a pane yourself — it reloads on every latexmk build
 ```
 
 ## How it behaves on reload
@@ -81,15 +92,15 @@ let g:vimtex_view_general_viewer = 'tmux split-window -h -l 45% pdfview'
 
 ## Troubleshooting
 
-- **No image, only the status bar:** passthrough is off. pdfview warns about this in the status bar. Run `tmux set -g allow-passthrough all`.
+- **No image, only the status bar:** passthrough is off. pappy warns about this in the status bar. Run `tmux set -g allow-passthrough all`.
 - **Blurry or oversized rendering:** cell size detection is off. Check `tmux display -p '#{client_cell_width}x#{client_cell_height}'`. If it shows 0, pass `--cell-size`; for a non-Retina display pass `--hidpi 1`.
 - **Image vanished after switching tmux windows:** enable `focus-events on`, or press `Ctrl-L`.
-- **Debug log:** `PDFVIEW_LOG=/tmp/pdfview.log pdfview file.pdf`.
+- **Debug log:** `PAPPY_LOG=/tmp/pappy.log pappy file.pdf`.
 
 ## Design notes (tmux + iTerm2 gotchas)
 
-- tmux writes passthrough bytes wherever the *outer* cursor happens to be, then resets its cursor state. So pdfview queries the pane's absolute offset (`#{pane_left}`, `#{pane_top}`, plus the status line if it's on top) and carries an absolute cursor move **inside** the passthrough envelope.
-- tmux drops cell writes that don't change its grid, and `EL`/`ED` on empty lines do nothing. Writing spaces over blank cells would therefore never erase an image. pdfview alternates the clear character between a space and U+2800 (braille blank), so every clear really reaches iTerm2.
+- tmux writes passthrough bytes wherever the *outer* cursor happens to be, then resets its cursor state. So pappy queries the pane's absolute offset (`#{pane_left}`, `#{pane_top}`, plus the status line if it's on top) and carries an absolute cursor move **inside** the passthrough envelope.
+- tmux drops cell writes that don't change its grid, and `EL`/`ED` on empty lines do nothing. Writing spaces over blank cells would therefore never erase an image. pappy alternates the clear character between a space and U+2800 (braille blank), so every clear really reaches iTerm2.
 - No terminal queries are made, so nothing can hang behind tmux. Cell size comes from `TIOCGWINSZ` or CLI flags.
 
 See `docs/SPEC.md` for the full spec and `ROADMAP.md` for deferred features.

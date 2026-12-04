@@ -4,10 +4,14 @@
 //! rendered. Nothing ever clears the image except a geometry change.
 
 use crate::graphics::Encoder;
+use crate::hints::{self, HintMode, UriAction};
+use crate::jumps::Jumplist;
 use crate::keys::{Action, Edge, HELP, Key, Parser};
+use crate::nav::{Dest, LinkTarget, NavData, NavSource};
+use crate::outline::{self, Popup};
 use crate::pdf::Rasterizer;
 use crate::render::{Done, FrameKey, Job, Pool};
-use crate::term::{self, CellOverride};
+use crate::term::{self, CellOverride, LineStyle};
 use crate::view::{CropBox, Fit, Geometry, Layout, View};
 use crate::watch::{DocEvent, Document, Loader};
 use anyhow::Result;
@@ -39,6 +43,16 @@ enum Msg {
     Sticky(String),
 }
 
+/// What has the keyboard (and, for overlays, the screen).
+enum Mode {
+    Normal,
+    Help,
+    Outline(Popup),
+    Hints(HintMode),
+}
+
+const NO_HYPERREF: &str = "(compile with hyperref)";
+
 pub struct App {
     cfg: Config,
     doc: Document,
@@ -57,7 +71,16 @@ pub struct App {
     status_cache: String,
     msg: Option<Msg>,
     show_status: bool,
-    help: bool,
+    mode: Mode,
+    /// Outline + links, tagged with the document generation they came from.
+    nav: Option<(u64, Arc<NavData>)>,
+    jumps: Jumplist,
+    /// The outline list or hint labels need drawing.
+    overlay_dirty: bool,
+    /// Hint label cells currently on screen: (col, row, len).
+    labels_drawn: Vec<(u16, u16, usize)>,
+    /// Label cells to blank before the next image is emitted.
+    blank_queue: Vec<(u16, u16, usize)>,
     quit: Arc<AtomicBool>,
 }
 
@@ -70,12 +93,13 @@ impl App {
         doc: Document,
         view: View,
         raster: Arc<dyn Rasterizer>,
+        nav: Arc<dyn NavSource>,
         loader: Loader,
         doc_rx: Receiver<DocEvent>,
         quit: Arc<AtomicBool>,
     ) -> Result<App> {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let pool = Pool::new(2, raster, done_tx);
+        let pool = Pool::new(2, raster, nav, done_tx);
         let geom = term::geometry(cfg.cells, true)?;
         let parser = Parser::new(cfg.pan_step);
         let msg = cfg.warning.map(|w| Msg::Sticky(w.to_string()));
@@ -97,7 +121,12 @@ impl App {
             status_cache: String::new(),
             msg,
             show_status: true,
-            help: false,
+            mode: Mode::Normal,
+            nav: None,
+            jumps: Jumplist::default(),
+            overlay_dirty: false,
+            labels_drawn: Vec::new(),
+            blank_queue: Vec::new(),
             quit,
         })
     }
@@ -185,6 +214,16 @@ impl App {
                 }),
             }
         }
+        if self.nav.as_ref().map(|(g, _)| *g) != Some(self.doc.generation) {
+            // Right after the current frame: it's quick and the keys need it.
+            jobs.insert(
+                jobs.len().min(1),
+                Job::Nav {
+                    generation: self.doc.generation,
+                    path: self.doc.snapshot.clone(),
+                },
+            );
+        }
         self.pool.set_jobs(jobs);
     }
 
@@ -194,7 +233,20 @@ impl App {
         match a {
             Action::Next(k) => self.view.goto(page.saturating_add(k), n),
             Action::Prev(k) => self.view.goto(page.saturating_sub(k), n),
-            Action::Goto(p) => self.view.goto(p.saturating_sub(1), n),
+            Action::Goto(p) => {
+                self.jumps.record(self.view.mark());
+                self.view.goto(p.saturating_sub(1), n);
+            }
+            Action::JumpBack(k) => match self.jumps.back(self.view.mark(), k) {
+                Some(m) => self.view.restore(&m, n),
+                None => self.flash("start of jumplist"),
+            },
+            Action::JumpForward(k) => match self.jumps.forward(self.view.mark(), k) {
+                Some(m) => self.view.restore(&m, n),
+                None => self.flash("end of jumplist"),
+            },
+            Action::Outline => self.open_outline(),
+            Action::FollowLink => self.open_hints(),
             Action::Pan { dx, dy } => self.pan(dx, dy),
             Action::Edge(e) => {
                 const FAR: f64 = 1e9; // clamped to the page edge by `pan`
@@ -224,7 +276,7 @@ impl App {
             }
             Action::Redraw => self.redraw_all(),
             Action::Help => {
-                self.help = true;
+                self.mode = Mode::Help;
                 self.redraw_all();
             }
             Action::Suspend => {
@@ -232,7 +284,7 @@ impl App {
                 self.refresh_geometry();
                 self.redraw_all();
             }
-            Action::NotYet(m) => self.msg = Some(Msg::Flash(m.into(), Instant::now())),
+            Action::NotYet(m) => self.flash(m),
             Action::Quit => self.quit.store(true, Ordering::Relaxed),
         }
         self.dirty = true;
@@ -254,17 +306,20 @@ impl App {
         match ev {
             Event::Key(k) => {
                 if let Some(key) = Key::from_event(k) {
-                    if self.help {
-                        // Any key closes the help overlay.
-                        self.help = false;
-                        self.redraw_all();
-                    } else if let Some(a) = self.parser.feed(key) {
-                        self.apply(a);
-                    }
+                    self.on_key(key);
                 }
             }
             Event::Resize(..) => {
+                // Label positions are stale after a resize.
+                if matches!(self.mode, Mode::Hints(_)) {
+                    self.exit_hints();
+                }
                 self.refresh_geometry();
+                if let Mode::Outline(p) = &mut self.mode
+                    && let Some((_, nav)) = &self.nav
+                {
+                    p.scroll(nav.outline.len(), list_height(self.geom));
+                }
                 self.redraw_all();
             }
             // tmux repaints the pane (wiping our image) when it regains focus
@@ -274,10 +329,185 @@ impl App {
         }
     }
 
+    fn on_key(&mut self, key: Key) {
+        match &mut self.mode {
+            Mode::Normal => {
+                if let Some(a) = self.parser.feed(key) {
+                    self.apply(a);
+                }
+            }
+            Mode::Help => {
+                // Any key closes the help overlay.
+                self.mode = Mode::Normal;
+                self.redraw_all();
+            }
+            Mode::Outline(p) => {
+                let Some((_, nav)) = self.nav.clone() else {
+                    self.close_overlay();
+                    return;
+                };
+                match p.feed(key, &nav.outline, list_height(self.geom)) {
+                    outline::Cmd::None => self.overlay_dirty = true,
+                    outline::Cmd::Close => self.close_overlay(),
+                    outline::Cmd::NoTarget => self.flash("that entry has no target"),
+                    outline::Cmd::Jump(i) => {
+                        self.close_overlay();
+                        if let Some(d) = nav.outline[i].dest {
+                            self.jump_to(d);
+                        }
+                    }
+                }
+                self.status_cache.clear();
+            }
+            Mode::Hints(m) => {
+                match m.feed(key) {
+                    hints::Cmd::Narrowed => {
+                        // Erase every label, put the image back, redraw the survivors.
+                        self.blank_queue.append(&mut self.labels_drawn);
+                        self.shown = None;
+                        self.overlay_dirty = true;
+                    }
+                    hints::Cmd::Cancel => self.exit_hints(),
+                    hints::Cmd::Follow(i) => {
+                        self.exit_hints();
+                        self.follow(i);
+                    }
+                }
+                self.status_cache.clear();
+            }
+        }
+    }
+
+    fn flash(&mut self, m: impl Into<String>) {
+        self.msg = Some(Msg::Flash(m.into(), Instant::now()));
+    }
+
+    fn close_overlay(&mut self) {
+        self.mode = Mode::Normal;
+        self.redraw_all();
+    }
+
+    /// Record the current position, then land with `d` at the top of the view.
+    fn jump_to(&mut self, d: Dest) {
+        let n = self.doc.pages.len();
+        if d.page >= n {
+            self.flash("link target is past the end (document changed?)");
+            return;
+        }
+        self.jumps.record(self.view.mark());
+        let crop = self.crop_for(d.page).unwrap_or(CropBox::FULL);
+        let page = self.doc.pages[d.page];
+        self.view.goto_dest(&d, n, page, crop, self.geom);
+        if let Some((_, l)) = self.target(&self.view) {
+            crate::log(format_args!(
+                "jump to {d:?}: view top at y = {:.1} pt",
+                l.oy / l.content_h * page.h
+            ));
+        }
+        self.dirty = true;
+    }
+
+    fn open_outline(&mut self) {
+        let Some((_, nav)) = self.nav.clone() else {
+            self.flash("outline loading…");
+            return;
+        };
+        if nav.outline.is_empty() {
+            self.flash(format!("no outline in this PDF {NO_HYPERREF}"));
+            return;
+        }
+        // Which entries are at or before the top of the current view.
+        let page = self.view.page;
+        let top = self
+            .target(&self.view)
+            .map(|(_, l)| l.oy / l.content_h)
+            .unwrap_or(0.0);
+        let before: Vec<bool> = nav
+            .outline
+            .iter()
+            .map(|it| match it.dest {
+                Some(d) if d.page < page => true,
+                Some(d) if d.page == page && d.page < self.doc.pages.len() => {
+                    let crop = self.crop_for(d.page).unwrap_or(CropBox::FULL);
+                    let (_, fy) = self
+                        .view
+                        .content_point(self.doc.pages[d.page], crop, d.x, d.y);
+                    fy.unwrap_or(0.0) <= top + 1e-3
+                }
+                _ => false,
+            })
+            .collect();
+        let mut p = Popup::new(&before);
+        p.scroll(nav.outline.len(), list_height(self.geom));
+        self.mode = Mode::Outline(p);
+        self.redraw_all();
+    }
+
+    fn open_hints(&mut self) {
+        let nav = match &self.nav {
+            Some((g, nav)) if *g == self.doc.generation => nav.clone(),
+            _ => {
+                self.flash("links loading…");
+                return;
+            }
+        };
+        if !nav.has_links() {
+            self.flash(format!("no links in this PDF {NO_HYPERREF}"));
+            return;
+        }
+        let page = self.view.page;
+        let Some((_, layout)) = self.target(&self.view) else {
+            self.flash("still rendering…");
+            return;
+        };
+        let crop = self.crop_for(page).unwrap_or(CropBox::FULL);
+        let links = nav.links.get(page).map(Vec::as_slice).unwrap_or(&[]);
+        let hs = hints::place(links, &self.view, self.doc.pages[page], crop, &layout);
+        if hs.is_empty() {
+            self.flash("no links in view");
+            return;
+        }
+        self.mode = Mode::Hints(HintMode::new(hs));
+        self.overlay_dirty = true;
+        self.status_cache.clear();
+    }
+
+    /// Leave hint mode: erase the labels and put the image back under them.
+    fn exit_hints(&mut self) {
+        self.mode = Mode::Normal;
+        self.blank_queue.append(&mut self.labels_drawn);
+        self.shown = None;
+        self.status_cache.clear();
+    }
+
+    fn follow(&mut self, i: usize) {
+        let Some(link) = self
+            .nav
+            .as_ref()
+            .and_then(|(_, n)| n.links.get(self.view.page)?.get(i).cloned())
+        else {
+            return;
+        };
+        match link.target {
+            LinkTarget::Internal(d) => self.jump_to(d),
+            LinkTarget::Uri(u) => match hints::check_uri(&u) {
+                UriAction::Open => match open_uri(&u) {
+                    Ok(()) => self.flash(format!("opened {u}")),
+                    Err(e) => self.msg = Some(Msg::Sticky(format!("couldn't open {u}: {e}"))),
+                },
+                UriAction::Refuse(what) => self.flash(format!("won't open {what}")),
+            },
+            t @ LinkTarget::Unsupported(_) => {
+                self.flash(format!("can't follow {}", hints::describe(&t)))
+            }
+        }
+    }
+
     fn redraw_all(&mut self) {
         self.need_clear = true;
         self.shown = None;
         self.status_cache.clear();
+        self.overlay_dirty = true;
         self.dirty = true;
     }
 
@@ -303,6 +533,29 @@ impl App {
                     .insert((generation, page), crop.unwrap_or(CropBox::FULL));
                 self.dirty = true;
             }
+            Done::Nav { generation, nav } => {
+                if self.nav.as_ref().is_some_and(|(g, _)| *g >= generation) {
+                    return; // stale
+                }
+                let nav = match nav {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.msg = Some(Msg::Sticky(format!("couldn't read outline/links: {e:#}")));
+                        NavData::default()
+                    }
+                };
+                let old = self.nav.replace((generation, Arc::new(nav)));
+                if let Mode::Outline(p) = &mut self.mode
+                    && let (Some((_, old)), Some((_, new))) = (old, &self.nav)
+                {
+                    if new.outline.is_empty() {
+                        self.close_overlay();
+                    } else {
+                        p.reselect(&old.outline, &new.outline, list_height(self.geom));
+                        self.overlay_dirty = true;
+                    }
+                }
+            }
         }
     }
 
@@ -312,6 +565,10 @@ impl App {
                 let old_gen = self.doc.generation;
                 self.doc = doc;
                 self.view.clamp_page(self.doc.pages.len());
+                // Link positions may have moved.
+                if matches!(self.mode, Mode::Hints(_)) {
+                    self.exit_hints();
+                }
                 self.crops.retain(|(g, _), _| *g != old_gen);
                 self.msg = Some(Msg::Flash("reloaded".into(), Instant::now()));
                 self.dirty = true;
@@ -327,22 +584,36 @@ impl App {
     // ---- output --------------------------------------------------------
 
     fn present(&mut self, out: &mut impl Write) -> Result<()> {
-        if self.help {
-            if self.need_clear {
-                term::clear_rows(out, self.geom.cols, self.geom.rows)?;
-                term::draw_help(out, self.geom, HELP)?;
-                self.need_clear = false;
-                out.flush()?;
+        match &self.mode {
+            Mode::Help => {
+                if self.need_clear {
+                    term::clear_rows(out, self.geom.cols, self.geom.rows)?;
+                    term::draw_help(out, self.geom, HELP)?;
+                    self.need_clear = false;
+                    out.flush()?;
+                }
+                return Ok(());
             }
-            return Ok(());
+            Mode::Outline(_) => return self.present_outline(out),
+            _ => {}
         }
         let mut wrote = false;
         if self.need_clear {
             term::clear_image_area(out, self.geom)?;
             self.need_clear = false;
             self.status_cache.clear();
+            // The clear wiped any labels too.
+            self.labels_drawn.clear();
+            self.blank_queue.clear();
+            self.overlay_dirty = true;
             wrote = true;
         }
+        if !self.blank_queue.is_empty() {
+            term::blank_cells(out, &self.blank_queue)?;
+            self.blank_queue.clear();
+            wrote = true;
+        }
+        let mut image_written = false;
         if let Some((key, layout)) = self.target(&self.view) {
             let is_shown = self.shown.as_ref().is_some_and(|s| s.key == key);
             if !is_shown && let Some(png) = self.cache.get(&key).cloned() {
@@ -370,7 +641,77 @@ impl App {
                 self.shown = Some(Shown { key, layout });
                 self.status_cache.clear();
                 wrote = true;
+                image_written = true;
             }
+        }
+        if let Mode::Hints(m) = &self.mode
+            && (self.overlay_dirty || image_written)
+            && self.shown.is_some()
+        {
+            let labels: Vec<(u16, u16, &str)> = m
+                .visible()
+                .map(|h| (h.col, h.row, h.label.as_str()))
+                .collect();
+            term::draw_hint_labels(out, labels.iter().copied())?;
+            self.labels_drawn = labels
+                .iter()
+                .map(|&(c, r, l)| (c, r, l.chars().count()))
+                .collect();
+            self.overlay_dirty = false;
+            wrote = true;
+        }
+        let (left, right) = self.status_text();
+        let combined = format!("{left}\0{right}");
+        if self.show_status && combined != self.status_cache {
+            term::draw_status(out, self.geom, &left, &right)?;
+            self.status_cache = combined;
+            wrote = true;
+        }
+        if wrote {
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    fn present_outline(&mut self, out: &mut impl Write) -> Result<()> {
+        let Mode::Outline(p) = &self.mode else {
+            return Ok(());
+        };
+        let mut wrote = false;
+        if self.need_clear {
+            term::clear_image_area(out, self.geom)?;
+            self.need_clear = false;
+            self.status_cache.clear();
+            self.labels_drawn.clear();
+            self.blank_queue.clear();
+            self.overlay_dirty = true;
+            wrote = true;
+        }
+        if self.overlay_dirty
+            && let Some((_, nav)) = &self.nav
+        {
+            let width = self.geom.cols as usize;
+            let lines: Vec<(String, LineStyle)> = nav
+                .outline
+                .iter()
+                .enumerate()
+                .skip(p.top)
+                .take(list_height(self.geom))
+                .map(|(i, it)| {
+                    let st = if i == p.sel {
+                        LineStyle::Selected
+                    } else if it.dest.is_none() {
+                        LineStyle::Dim
+                    } else {
+                        LineStyle::Normal
+                    };
+                    (outline::line(it, width), st)
+                })
+                .collect();
+            let header = " Contents   j/k move · Enter jump · Esc close";
+            term::draw_outline(out, self.geom, header, &lines)?;
+            self.overlay_dirty = false;
+            wrote = true;
         }
         let (left, right) = self.status_text();
         let combined = format!("{left}\0{right}");
@@ -393,6 +734,17 @@ impl App {
                 left.push_str(m);
             }
             None => {}
+        }
+        match &self.mode {
+            Mode::Outline(p) => {
+                let n = self.nav.as_ref().map_or(0, |(_, n)| n.outline.len());
+                let pending = p.pending();
+                return (left, format!("{pending}  contents  {}/{n} ", p.sel + 1));
+            }
+            Mode::Hints(m) => {
+                return (left, format!("follow: {}_ ", m.typed));
+            }
+            _ => {}
         }
         let mut flags = Vec::new();
         let busy = self
@@ -433,4 +785,25 @@ impl App {
         );
         (left, right)
     }
+}
+
+/// Rows available for outline entries (image area minus the header row).
+fn list_height(g: Geometry) -> usize {
+    (g.image_rows() as usize).saturating_sub(1).max(1)
+}
+
+/// Hand a URL to macOS's `open` (default browser / mail client). No shell is
+/// involved; the caller has already checked the scheme.
+fn open_uri(uri: &str) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("open")
+        .arg(uri)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }

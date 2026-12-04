@@ -58,7 +58,7 @@ pub struct Snapshots {
 
 impl Snapshots {
     pub fn new() -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!("pdfview-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pappy-{}", std::process::id()));
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         Ok(Snapshots {
             dir,
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn eof_marker() {
-        let dir = std::env::temp_dir().join(format!("pdfview-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("pappy-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("a.pdf");
         std::fs::write(&p, b"%PDF-1.4\n...stuff...\n%%EOF\n").unwrap();

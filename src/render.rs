@@ -4,6 +4,7 @@
 //! time the set of wanted frames changes, so jobs for pages the user has left
 //! are dropped before they start.
 
+use crate::nav::{NavData, NavSource};
 use crate::pdf::{PxRect, Rasterizer, Rgb};
 use crate::view::CropBox;
 use anyhow::Result;
@@ -58,6 +59,11 @@ pub enum Job {
         page: usize,
         path: PathBuf,
     },
+    /// Extract outline + links for a document generation.
+    Nav {
+        generation: u64,
+        path: PathBuf,
+    },
 }
 
 pub enum Done {
@@ -69,6 +75,10 @@ pub enum Done {
         generation: u64,
         page: usize,
         crop: Result<CropBox>,
+    },
+    Nav {
+        generation: u64,
+        nav: Result<NavData>,
     },
 }
 
@@ -84,7 +94,12 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn new(n: usize, raster: Arc<dyn Rasterizer>, tx: Sender<Done>) -> Pool {
+    pub fn new(
+        n: usize,
+        raster: Arc<dyn Rasterizer>,
+        nav: Arc<dyn NavSource>,
+        tx: Sender<Done>,
+    ) -> Pool {
         let queue = Queue {
             jobs: Vec::new(),
             running: Vec::new(),
@@ -95,10 +110,11 @@ impl Pool {
             .map(|_| {
                 let shared = shared.clone();
                 let raster = raster.clone();
+                let nav = nav.clone();
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     while let Some(job) = next_job(&shared) {
-                        let done = run(&*raster, job.clone());
+                        let done = run(&*raster, &*nav, job.clone());
                         if let Ok(mut q) = shared.0.lock()
                             && let Some(i) = q.running.iter().position(|j| *j == job)
                         {
@@ -154,7 +170,7 @@ fn next_job(shared: &(Mutex<Queue>, Condvar)) -> Option<Job> {
     }
 }
 
-fn run(raster: &dyn Rasterizer, job: Job) -> Done {
+fn run(raster: &dyn Rasterizer, nav: &dyn NavSource, job: Job) -> Done {
     match job {
         Job::Frame { key, path } => {
             let png = raster
@@ -183,6 +199,10 @@ fn run(raster: &dyn Rasterizer, job: Job) -> Done {
                 crop,
             }
         }
+        Job::Nav { generation, path } => Done::Nav {
+            generation,
+            nav: crate::nav::extract_isolated(nav, &path),
+        },
     }
 }
 

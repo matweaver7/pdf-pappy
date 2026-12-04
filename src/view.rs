@@ -2,6 +2,7 @@
 //!
 //! Everything here is terminal- and backend-agnostic so it can be tested.
 
+use crate::nav::Dest;
 use crate::pdf::{PageSize, PxRect};
 
 /// Pane geometry. Cell sizes are in *device* pixels (HiDPI already applied).
@@ -100,6 +101,17 @@ pub enum Fit {
     Width,
 }
 
+/// A remembered position for the jumplist. Display toggles (rotation, crop,
+/// invert) are deliberately not part of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    pub page: usize,
+    pub cx: f64,
+    pub cy: f64,
+    pub zoom: f64,
+    pub fit: Fit,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct View {
     /// 0-based page index.
@@ -139,6 +151,9 @@ pub struct Layout {
     /// Visible part of the content in pixels.
     pub view_w: f64,
     pub view_h: f64,
+    /// Top-left of the visible part, in content pixels.
+    pub ox: f64,
+    pub oy: f64,
 }
 
 impl View {
@@ -219,6 +234,8 @@ impl View {
             content_h,
             view_w,
             view_h,
+            ox,
+            oy,
         }
     }
 
@@ -237,6 +254,84 @@ impl View {
             self.page = p;
             self.cy = 0.0;
         }
+    }
+
+    /// Jump so `dest` sits at the top of the viewport. `page` is the target
+    /// page's size (with `/Rotate` applied, like `layout` takes) and `crop` its
+    /// crop box. Zoom, fit and display toggles are kept.
+    pub fn goto_dest(
+        &mut self,
+        dest: &Dest,
+        n_pages: usize,
+        page: PageSize,
+        crop: CropBox,
+        g: Geometry,
+    ) {
+        self.goto(dest.page, n_pages);
+        let l = self.layout(page, crop, g);
+        let (tx, ty) = self.content_point(page, crop, dest.x, dest.y);
+        let half_h = l.view_h / 2.0 / l.content_h;
+        let half_w = l.view_w / 2.0 / l.content_w;
+        let cy = match ty {
+            Some(ty) => ty + half_h,
+            None => 0.0,
+        };
+        let cx = match tx {
+            // Only move sideways if the target is out of view: then put it at the left edge.
+            Some(tx) if tx < self.cx - half_w || tx > self.cx + half_w => tx + half_w,
+            _ => self.cx,
+        };
+        (self.cx, self.cy) = clamp_centre(cx, cy, l.content_w, l.content_h, l.view_w, l.view_h);
+    }
+
+    /// A page point (top-down points, `/Rotate` applied) as fractions of the
+    /// displayed content box: viewer rotation and crop applied. Unknown
+    /// coordinates stay unknown.
+    pub fn content_point(
+        &self,
+        page: PageSize,
+        crop: CropBox,
+        x: Option<f64>,
+        y: Option<f64>,
+    ) -> (Option<f64>, Option<f64>) {
+        let fx = x.map(|x| x / page.w.max(1.0));
+        let fy = y.map(|y| y / page.h.max(1.0));
+        let q = self.rotation % 4;
+        let (fx, fy) = match q {
+            1 => (fy.map(|f| 1.0 - f), fx),
+            2 => (fx.map(|f| 1.0 - f), fy.map(|f| 1.0 - f)),
+            3 => (fy, fx.map(|f| 1.0 - f)),
+            _ => (fx, fy),
+        };
+        let c = if self.crop {
+            crop.rotated(q)
+        } else {
+            CropBox::FULL
+        };
+        (
+            fx.map(|f| (f - c.x0) / (c.x1 - c.x0).max(1e-9)),
+            fy.map(|f| (f - c.y0) / (c.y1 - c.y0).max(1e-9)),
+        )
+    }
+
+    /// The part of the view a jumplist entry remembers.
+    pub fn mark(&self) -> Mark {
+        Mark {
+            page: self.page,
+            cx: self.cx,
+            cy: self.cy,
+            zoom: self.zoom,
+            fit: self.fit,
+        }
+    }
+
+    /// Restore a jumplist entry; the page is clamped if the document shrank.
+    pub fn restore(&mut self, m: &Mark, n_pages: usize) {
+        self.page = m.page.min(n_pages.saturating_sub(1));
+        self.cx = m.cx;
+        self.cy = m.cy;
+        self.zoom = m.zoom;
+        self.fit = m.fit;
     }
 
     /// After a reload the document may be shorter: clamp without resetting pan.
@@ -460,5 +555,127 @@ mod tests {
         }
         let r1 = c.rotated(1);
         assert!((r1.x0 - 0.1).abs() < 1e-12 && (r1.y0 - 0.1).abs() < 1e-12);
+    }
+
+    fn top_y_pt(v: &View, page: PageSize, g: Geometry) -> f64 {
+        // Page y (points) shown at the top edge of the viewport, rotation 0, no crop.
+        let l = v.layout(page, CropBox::FULL, g);
+        let oy = v.cy * l.content_h - l.view_h / 2.0;
+        oy / l.content_h * page.h
+    }
+
+    #[test]
+    fn goto_dest_puts_target_at_top_in_fill_width() {
+        let mut v = View::new(0);
+        v.set_fit(Fit::Width);
+        let d = Dest {
+            page: 2,
+            x: Some(100.0),
+            y: Some(150.0),
+        };
+        v.goto_dest(&d, 5, LETTER, CropBox::FULL, G);
+        assert_eq!(v.page, 2);
+        assert!((top_y_pt(&v, LETTER, G) - 150.0).abs() < 1e-6);
+        assert_eq!(v.cx, 0.5, "x visible: no horizontal move");
+    }
+
+    #[test]
+    fn goto_dest_zoomed_and_clamped_at_bottom() {
+        let mut v = View::new(0);
+        v.zoom_by(3.0);
+        let d = Dest {
+            page: 0,
+            x: None,
+            y: Some(200.0),
+        };
+        v.goto_dest(&d, 1, LETTER, CropBox::FULL, G);
+        assert!((top_y_pt(&v, LETTER, G) - 200.0).abs() < 1e-6);
+        // Near the bottom the page stops at its edge instead.
+        let d = Dest {
+            page: 0,
+            x: None,
+            y: Some(790.0),
+        };
+        v.goto_dest(&d, 1, LETTER, CropBox::FULL, G);
+        let l = v.layout(LETTER, CropBox::FULL, G);
+        assert!((l.window.y + l.window.h) as f64 >= l.content_h - 1.0);
+        // y = None → top of page.
+        v.goto_dest(
+            &Dest {
+                page: 0,
+                x: None,
+                y: None,
+            },
+            1,
+            LETTER,
+            CropBox::FULL,
+            G,
+        );
+        assert_eq!(v.layout(LETTER, CropBox::FULL, G).window.y, 0);
+    }
+
+    #[test]
+    fn goto_dest_moves_sideways_only_when_off_screen() {
+        let mut v = View::new(0);
+        v.zoom_by(4.0);
+        v.goto_dest(
+            &Dest {
+                page: 0,
+                x: Some(10.0),
+                y: Some(100.0),
+            },
+            1,
+            LETTER,
+            CropBox::FULL,
+            G,
+        );
+        let l = v.layout(LETTER, CropBox::FULL, G);
+        let scale = l.dpi / 72.0;
+        assert_eq!(
+            l.window.x,
+            (10.0 * scale).round() as u32,
+            "target at the left edge"
+        );
+    }
+
+    #[test]
+    fn content_point_handles_rotation_and_crop() {
+        let mut v = View::new(0);
+        assert_eq!(
+            v.content_point(LETTER, CropBox::FULL, Some(0.0), Some(792.0)),
+            (Some(0.0), Some(1.0))
+        );
+        v.rotate(); // 90° cw: page top-left → display top-right
+        assert_eq!(
+            v.content_point(LETTER, CropBox::FULL, Some(0.0), Some(0.0)),
+            (Some(1.0), Some(0.0))
+        );
+        assert_eq!(
+            v.content_point(LETTER, CropBox::FULL, None, Some(0.0)),
+            (Some(1.0), None)
+        );
+        let mut v = View::new(0);
+        v.crop = true;
+        let c = CropBox {
+            x0: 0.0,
+            y0: 0.5,
+            x1: 1.0,
+            y1: 1.0,
+        };
+        assert_eq!(v.content_point(LETTER, c, None, Some(594.0)).1, Some(0.5));
+    }
+
+    #[test]
+    fn mark_restore_round_trip() {
+        let mut v = View::new(3);
+        v.set_fit(Fit::Width);
+        v.zoom_by(2.0);
+        v.cy = 0.4;
+        let m = v.mark();
+        let mut w = View::new(0);
+        w.restore(&m, 10);
+        assert_eq!(w.mark(), m);
+        w.restore(&m, 2);
+        assert_eq!(w.page, 1);
     }
 }

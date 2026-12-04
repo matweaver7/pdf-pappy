@@ -16,6 +16,8 @@ pub enum Key {
     Backspace,
     Enter,
     Esc,
+    /// Also what terminals send for Ctrl-I.
+    Tab,
 }
 
 impl Key {
@@ -36,6 +38,7 @@ impl Key {
             KeyCode::Backspace => Key::Backspace,
             KeyCode::Esc => Key::Esc,
             KeyCode::Enter => Key::Enter,
+            KeyCode::Tab => Key::Tab,
             _ => return None,
         })
     }
@@ -63,6 +66,13 @@ pub enum Action {
     Reload,
     Redraw,
     Help,
+    /// Jumplist back / forward by N.
+    JumpBack(usize),
+    JumpForward(usize),
+    /// Open the outline popup.
+    Outline,
+    /// Enter link hint mode.
+    FollowLink,
     Suspend,
     NotYet(&'static str),
     Quit,
@@ -92,6 +102,12 @@ pub const HELP: &[(&str, &str)] = &[
     ("i", "invert colours"),
     ("r", "rotate 90°"),
     ("f", "full screen (hide status bar)"),
+    ("t", "table of contents (j/k, Enter jumps, Esc closes)"),
+    ("F", "follow a link: type its label (Esc cancels)"),
+    (
+        "Ctrl-O, Ctrl-I (Tab)",
+        "jump back / forward (after links, contents, g/G)",
+    ),
     ("Ctrl-R", "reload now (reloads are automatic)"),
     ("Ctrl-L", "redraw"),
     ("Ctrl-Z", "suspend"),
@@ -213,6 +229,10 @@ impl Parser {
             Key::Char('f') => Action::ToggleStatus,
             Key::Char('r') => Action::Rotate,
             Key::Char('?') => Action::Help,
+            Key::Char('t') => Action::Outline,
+            Key::Char('F') => Action::FollowLink,
+            Key::Ctrl('o') => Action::JumpBack(n),
+            Key::Tab | Key::Ctrl('i') => Action::JumpForward(n),
             Key::Char('/') | Key::Char('n') | Key::Char('N') => Action::NotYet(NO_SEARCH),
             Key::Ctrl('r') => Action::Reload,
             Key::Ctrl('l') => Action::Redraw,
@@ -364,6 +384,23 @@ mod tests {
             ]
         );
         assert_eq!(chars("/"), vec![Action::NotYet(NO_SEARCH)]);
+    }
+
+    #[test]
+    fn navigation_keys() {
+        assert_eq!(chars("tF"), vec![Action::Outline, Action::FollowLink]);
+        assert_eq!(
+            run(&[Ctrl('o'), Tab, Ctrl('i')]),
+            vec![
+                Action::JumpBack(1),
+                Action::JumpForward(1),
+                Action::JumpForward(1)
+            ]
+        );
+        assert_eq!(
+            run(&[Char('3'), Ctrl('o'), Char('2'), Tab]),
+            vec![Action::JumpBack(3), Action::JumpForward(2)]
+        );
     }
 
     #[test]

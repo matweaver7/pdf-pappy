@@ -1,0 +1,29 @@
+% Fixture for src/nav.rs tests. Regenerate: latexmk -pdf nav.tex && latexmk -c nav.tex
+\documentclass{article}
+\usepackage{pdflscape}
+\usepackage{hyperref}
+\begin{document}
+\section{Introduction}\label{sec:intro}
+See Section~\ref{sec:method} and \cite{knuth} and \url{https://example.com/a}.
+A long URL that breaks across lines in a narrow box:
+\parbox{4cm}{\url{https://example.com/a/very/long/path/that/must/wrap/somewhere/please}}.
+A dangerous link: \href{file:///etc/passwd}{local file}.
+
+\newpage
+\section{Method}\label{sec:method}
+Back to \ref{sec:intro}.
+\vspace*{12cm}
+\subsection{Details}\label{sec:details}
+Details text.
+\subsubsection{Deep}
+Deep text.
+
+\begin{landscape}
+\section{Wide}\label{sec:wide}
+A landscape page linking to \ref{sec:details}.
+\end{landscape}
+
+\begin{thebibliography}{1}
+\bibitem{knuth} D.~Knuth. \emph{The \TeX book}. 1984.
+\end{thebibliography}
+\end{document}
