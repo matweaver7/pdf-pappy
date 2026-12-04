@@ -3,7 +3,7 @@
 //! Invariant: whatever is on screen stays there until its replacement is fully
 //! rendered. Nothing ever clears the image except a geometry change.
 
-use crate::graphics::Encoder;
+use crate::graphics::{Encoder, KITTY_IDS};
 use crate::hints::{self, HintMode, UriAction};
 use crate::jumps::Jumplist;
 use crate::keys::{Action, Edge, HELP, Key, Parser};
@@ -36,6 +36,8 @@ pub struct Config {
 struct Shown {
     key: FrameKey,
     layout: Layout,
+    /// Which of `KITTY_IDS` the frame was sent as.
+    id: u32,
 }
 
 enum Msg {
@@ -199,6 +201,17 @@ impl App {
                 views.push(v);
             }
         }
+        // When the page scrolls vertically, `k` at the top lands at the
+        // bottom of the previous page: have that frame ready too.
+        let scrolls = self
+            .target(&self.view)
+            .is_some_and(|(_, l)| l.content_h > l.view_h + 0.5);
+        if scrolls && self.view.page > 0 {
+            let mut v = self.view.clone();
+            v.goto(self.view.page - 1, n);
+            v.cy = 1.0;
+            views.insert(2.min(views.len()), v);
+        }
         let mut jobs = Vec::new();
         for v in &views {
             match self.target(v) {
@@ -229,10 +242,16 @@ impl App {
 
     fn apply(&mut self, a: Action) {
         let n = self.doc.pages.len();
-        let page = self.view.page;
         match a {
-            Action::Next(k) => self.view.goto(page.saturating_add(k), n),
-            Action::Prev(k) => self.view.goto(page.saturating_sub(k), n),
+            Action::Next(k) => self.view.flip(true, k, n),
+            Action::Prev(k) => self.view.flip(false, k, n),
+            Action::Scroll { dir, step, n: k } => {
+                // No layout until a cropped page's box is known (a moment);
+                // like panning, the key does nothing until then.
+                if let Some((_, l)) = self.target(&self.view) {
+                    self.view.scroll(dir, step, k, &l, n);
+                }
+            }
             Action::Goto(p) => {
                 self.jumps.record(self.view.mark());
                 self.view.goto(p.saturating_sub(1), n);
@@ -247,7 +266,6 @@ impl App {
             },
             Action::Outline => self.open_outline(),
             Action::FollowLink => self.open_hints(),
-            Action::Pan { dx, dy } => self.pan(dx, dy),
             Action::Edge(e) => {
                 const FAR: f64 = 1e9; // clamped to the page edge by `pan`
                 match e {
@@ -625,20 +643,28 @@ impl App {
                 if self.shown.is_some() && !same_place {
                     term::clear_image_area(out, self.geom)?;
                 }
-                // In tmux the image is placed in outer-terminal coordinates,
+                // iTerm2 in tmux places images in outer-terminal coordinates,
                 // so add this pane's offset (queried fresh: panes move).
-                let (ox, oy) = if self.cfg.encoder.tmux {
+                let (ox, oy) = if self.cfg.encoder.outer_coords() {
                     crate::env::pane_origin().unwrap_or((0, 0))
                 } else {
                     (0, 0)
                 };
                 let at = (ox + layout.col0, oy + layout.row0);
-                let img = self
-                    .cfg
-                    .encoder
-                    .image(&png, layout.img_cols, layout.img_rows, at);
-                out.write_all(&img)?;
-                self.shown = Some(Shown { key, layout });
+                // Alternate kitty IDs so the old frame stays up until the new
+                // one's placeholders replace it, then free the old one.
+                let prev = self.shown.as_ref().map(|s| s.id);
+                let id = if prev == Some(KITTY_IDS[0]) {
+                    KITTY_IDS[1]
+                } else {
+                    KITTY_IDS[0]
+                };
+                let enc = self.cfg.encoder;
+                out.write_all(&enc.image(&png, layout.img_cols, layout.img_rows, at, id))?;
+                if let Some(old) = prev {
+                    out.write_all(&enc.release(old))?;
+                }
+                self.shown = Some(Shown { key, layout, id });
                 self.status_cache.clear();
                 wrote = true;
                 image_written = true;

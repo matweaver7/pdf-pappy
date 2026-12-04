@@ -1,6 +1,7 @@
 //! Key parsing. Bindings follow tdf's layout (see `HELP`), plus count
 //! prefixes (`5l`) and a few extras that don't conflict.
 
+pub use crate::view::Dir;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,10 +51,12 @@ pub enum Action {
     Prev(usize),
     /// 1-based page number.
     Goto(usize),
-    /// Pan by a fraction of the viewport (count already applied).
-    Pan {
-        dx: f64,
-        dy: f64,
+    /// `hjkl` / arrows: pan `step` (a fraction of the viewport, count
+    /// applied) if the page overflows that way, else flip `n` pages.
+    Scroll {
+        dir: Dir,
+        step: f64,
+        n: usize,
     },
     /// Jump to an edge of the page: top / bottom / left / right.
     Edge(Edge),
@@ -87,14 +90,18 @@ pub enum Edge {
 }
 
 pub const HELP: &[(&str, &str)] = &[
-    ("l, h, right, left", "next / previous page"),
     (
         "j, k, down, up",
-        "next / previous page (one page fills the screen)",
+        "scroll down / up; at the page edge, next / previous page",
     ),
+    (
+        "l, h, right, left",
+        "scroll right / left; next / previous page if the width fits",
+    ),
+    ("J, L / K, H", "next / previous page"),
+    ("space, PgDn / Bksp, PgUp", "next / previous page"),
     ("g<number><Enter>", "go to page"),
     ("gg, G", "top / bottom of page"),
-    ("H, J, K, L", "pan left / down / up / right (3J = 3 steps)"),
     ("0, $", "left / right edge of page"),
     ("z", "toggle fill-width / fit-page"),
     ("o, O  (+, -)", "zoom in / out"),
@@ -113,7 +120,10 @@ pub const HELP: &[(&str, &str)] = &[
     ("Ctrl-Z", "suspend"),
     ("?", "this help"),
     ("q, Esc", "quit"),
-    ("<count>", "prefix: 5l = forward 5 pages, 12G = page 12"),
+    (
+        "<count>",
+        "prefix: 5J = forward 5 pages, 3j = 3 steps, 12G = page 12",
+    ),
 ];
 
 #[derive(Debug)]
@@ -192,19 +202,14 @@ impl Parser {
         let n = self.count.take().unwrap_or(1).max(1);
         let nf = n as f64;
         let step = self.pan_step * nf;
+        let scroll = |dir| Action::Scroll { dir, step, n };
         Some(match key {
-            Key::Char('l')
-            | Key::Right
-            | Key::Char('j')
-            | Key::Down
-            | Key::Char(' ')
-            | Key::PageDown => Action::Next(n),
-            Key::Char('h')
-            | Key::Left
-            | Key::Char('k')
-            | Key::Up
-            | Key::PageUp
-            | Key::Backspace => Action::Prev(n),
+            Key::Char('j') | Key::Down => scroll(Dir::Down),
+            Key::Char('k') | Key::Up => scroll(Dir::Up),
+            Key::Char('l') | Key::Right => scroll(Dir::Right),
+            Key::Char('h') | Key::Left => scroll(Dir::Left),
+            Key::Char('J') | Key::Char('L') | Key::Char(' ') | Key::PageDown => Action::Next(n),
+            Key::Char('K') | Key::Char('H') | Key::PageUp | Key::Backspace => Action::Prev(n),
             Key::Char('g') => {
                 self.goto = Some(String::new());
                 return None;
@@ -213,10 +218,6 @@ impl Parser {
             Key::Char('G') => Action::Edge(Edge::Bottom),
             Key::Char('0') => Action::Edge(Edge::Left),
             Key::Char('$') => Action::Edge(Edge::Right),
-            Key::Char('H') => Action::Pan { dx: -step, dy: 0.0 },
-            Key::Char('L') => Action::Pan { dx: step, dy: 0.0 },
-            Key::Char('J') => Action::Pan { dx: 0.0, dy: step },
-            Key::Char('K') => Action::Pan { dx: 0.0, dy: -step },
             Key::Char('o') | Key::Char('+') | Key::Char('=') => {
                 Action::Zoom(crate::view::ZOOM_STEP.powi(n as i32))
             }
@@ -257,28 +258,46 @@ mod tests {
         run(&s.chars().map(Char).collect::<Vec<_>>())
     }
 
+    fn scroll(dir: Dir, n: usize) -> Action {
+        Action::Scroll {
+            dir,
+            step: DEFAULT_PAN * n as f64,
+            n,
+        }
+    }
+
+    #[test]
+    fn scroll_keys() {
+        let want = vec![
+            scroll(Dir::Left, 1),
+            scroll(Dir::Down, 1),
+            scroll(Dir::Up, 1),
+            scroll(Dir::Right, 1),
+        ];
+        assert_eq!(chars("hjkl"), want);
+        assert_eq!(run(&[Left, Down, Up, Right]), want);
+        assert_eq!(chars("5l"), vec![scroll(Dir::Right, 5)]);
+        assert_eq!(chars("12k"), vec![scroll(Dir::Up, 12)]);
+    }
+
     #[test]
     fn page_keys() {
         assert_eq!(
-            chars("ljhk"),
+            chars("JLKH "),
             vec![
                 Action::Next(1),
                 Action::Next(1),
                 Action::Prev(1),
-                Action::Prev(1)
+                Action::Prev(1),
+                Action::Next(1)
             ]
         );
         assert_eq!(
-            run(&[Right, Down, Left, Up]),
-            vec![
-                Action::Next(1),
-                Action::Next(1),
-                Action::Prev(1),
-                Action::Prev(1)
-            ]
+            run(&[PageDown, PageUp, Backspace]),
+            vec![Action::Next(1), Action::Prev(1), Action::Prev(1)]
         );
-        assert_eq!(chars("5l"), vec![Action::Next(5)]);
-        assert_eq!(chars("12k"), vec![Action::Prev(12)]);
+        assert_eq!(chars("5J"), vec![Action::Next(5)]);
+        assert_eq!(chars("12H"), vec![Action::Prev(12)]);
     }
 
     #[test]
@@ -292,7 +311,7 @@ mod tests {
             vec![Action::Goto(7)]
         );
         assert_eq!(
-            run(&[Char('g'), Char('4'), Esc, Char('l')]),
+            run(&[Char('g'), Char('4'), Esc, Char('L')]),
             vec![Action::Next(1)]
         );
         // g + Enter with no digits does nothing
@@ -322,28 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn pan_and_zoom() {
-        assert_eq!(
-            chars("HJKL"),
-            vec![
-                Action::Pan {
-                    dx: -DEFAULT_PAN,
-                    dy: 0.0
-                },
-                Action::Pan {
-                    dx: 0.0,
-                    dy: DEFAULT_PAN
-                },
-                Action::Pan {
-                    dx: 0.0,
-                    dy: -DEFAULT_PAN
-                },
-                Action::Pan {
-                    dx: DEFAULT_PAN,
-                    dy: 0.0
-                }
-            ]
-        );
+    fn zoom() {
         assert_eq!(
             chars("oO"),
             vec![
@@ -356,9 +354,23 @@ mod tests {
     #[test]
     fn pan_step_is_configurable_and_counts_multiply() {
         let mut p = Parser::new(0.25);
-        assert_eq!(p.feed(Char('J')), Some(Action::Pan { dx: 0.0, dy: 0.25 }));
+        assert_eq!(
+            p.feed(Char('j')),
+            Some(Action::Scroll {
+                dir: Dir::Down,
+                step: 0.25,
+                n: 1
+            })
+        );
         p.feed(Char('4'));
-        assert_eq!(p.feed(Char('H')), Some(Action::Pan { dx: -1.0, dy: 0.0 }));
+        assert_eq!(
+            p.feed(Char('h')),
+            Some(Action::Scroll {
+                dir: Dir::Left,
+                step: 1.0,
+                n: 4
+            })
+        );
     }
 
     #[test]
@@ -405,13 +417,13 @@ mod tests {
 
     #[test]
     fn esc_clears_count_then_quits() {
-        assert_eq!(run(&[Char('5'), Esc, Char('l')]), vec![Action::Next(1)]);
+        assert_eq!(run(&[Char('5'), Esc, Char('L')]), vec![Action::Next(1)]);
         assert_eq!(run(&[Esc]), vec![Action::Quit]);
         assert_eq!(chars("q"), vec![Action::Quit]);
     }
 
     #[test]
     fn unknown_key_drops_count() {
-        assert_eq!(chars("5xl"), vec![Action::Next(1)]);
+        assert_eq!(chars("5xL"), vec![Action::Next(1)]);
     }
 }

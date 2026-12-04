@@ -1,4 +1,5 @@
 mod app;
+mod diacritics;
 mod env;
 mod graphics;
 mod hints;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// Terminal PDF viewer for iTerm2 (inline images), built to work inside tmux.
+/// Terminal PDF viewer for iTerm2, kitty and Ghostty (inline images), built to work inside tmux.
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Cli {
@@ -45,12 +46,15 @@ struct Cli {
     /// Start with margin auto-crop on
     #[arg(long)]
     crop: bool,
-    /// Pan distance per H/J/K/L press, as a fraction of the visible area
+    /// Scroll distance per h/j/k/l press, as a fraction of the visible area
     #[arg(long, default_value_t = keys::DEFAULT_PAN)]
     pan_step: f64,
     /// Send each image as a single OSC 1337 File= sequence (iTerm2 < 3.5)
     #[arg(long)]
     no_multipart: bool,
+    /// Image protocol (detected from the terminal when omitted)
+    #[arg(long, value_enum)]
+    protocol: Option<graphics::Protocol>,
 }
 
 fn parse_cell(s: &str) -> Result<(f64, f64), String> {
@@ -87,6 +91,12 @@ fn run() -> Result<()> {
     }
 
     let tmux = env::in_tmux();
+    let protocol = cli.protocol.unwrap_or_else(|| env::detect_protocol(tmux));
+    let encoder = graphics::Encoder {
+        protocol,
+        tmux,
+        multipart: !cli.no_multipart,
+    };
     let warning = if tmux {
         env::passthrough_warning()
     } else {
@@ -131,18 +141,17 @@ fn run() -> Result<()> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        encoder: graphics::Encoder {
-            tmux,
-            multipart: !cli.no_multipart,
-        },
+        encoder,
         cells: term::CellOverride {
             cell: cli.cell_size,
             hidpi: cli.hidpi,
+            reports_points: protocol == graphics::Protocol::Iterm,
         },
         warning,
         pan_step: cli.pan_step,
     };
 
+    term::set_teardown(encoder.teardown());
     let guard = term::Guard::enter()?;
     let nav: Arc<dyn nav::NavSource> = Arc::new(nav::Lopdf);
     let result =

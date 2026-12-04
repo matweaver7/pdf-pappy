@@ -7,6 +7,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Protocol-specific bytes `restore` sends to free terminal-side images.
+static TEARDOWN: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
+/// Register bytes to send on every restore (exit, panic, suspend).
+pub fn set_teardown(bytes: Vec<u8>) {
+    let _ = TEARDOWN.set(bytes);
+}
+
 thread_local! {
     static QUIET_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -74,7 +82,7 @@ impl Drop for Guard {
 }
 
 /// Idempotent terminal restore. Clears the screen first so no inline image
-/// survives in iTerm2's cells after we leave.
+/// survives in the cells after we leave, then frees any terminal-side images.
 pub fn restore() {
     if !ACTIVE.swap(false, Ordering::SeqCst) {
         return;
@@ -82,6 +90,9 @@ pub fn restore() {
     let mut out = io::stdout();
     if let Ok((cols, rows)) = terminal::size() {
         let _ = clear_rows(&mut out, cols, rows);
+    }
+    if let Some(t) = TEARDOWN.get() {
+        let _ = out.write_all(t);
     }
     let _ = out
         .queue(terminal::Clear(terminal::ClearType::All))
@@ -97,6 +108,9 @@ pub fn restore() {
 pub struct CellOverride {
     pub cell: Option<(f64, f64)>,
     pub hidpi: Option<f64>,
+    /// The terminal reports its size in points, not pixels (iTerm2), so a
+    /// small cell means Retina.
+    pub reports_points: bool,
 }
 
 /// Pane size and cell size in device pixels. Never blocks: uses
@@ -116,7 +130,7 @@ pub fn geometry(ov: CellOverride, status_bar: bool) -> io::Result<Geometry> {
     let scale = match ov.hidpi {
         Some(s) => s,
         // Points rather than pixels (or the fallback): assume Retina.
-        None if !from_cli && cw < 12.0 => 2.0,
+        None if !from_cli && (ov.reports_points || ws.width == 0) && cw < 12.0 => 2.0,
         None => 1.0,
     };
     Ok(Geometry {

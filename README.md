@@ -1,6 +1,6 @@
 # pdf-pappy
 
-A PDF viewer for iTerm2 that also works inside tmux, with flicker-free live reload and vim style navigation.
+A PDF viewer for iTerm2, kitty and Ghostty that also works inside tmux, with flicker-free live reload and vim style navigation.
 
 ## Table of contents
 
@@ -13,7 +13,11 @@ A PDF viewer for iTerm2 that also works inside tmux, with flicker-free live relo
 
 ## Requirements
 
-- macOS with iTerm2 ≥ 3.5 (older versions work with `--no-multipart`)
+- A terminal with inline images, either:
+  - iTerm2 ≥ 3.5 (older versions work with `--no-multipart`), or another terminal with iTerm2's protocol, such as WezTerm
+  - kitty ≥ 0.28 or Ghostty (kitty graphics protocol with Unicode placeholders)
+
+  pappy picks the protocol from the environment; override it with `--protocol iterm|kitty`.
 - Optional: tmux ≥ 3.3, to run pappy inside a tmux pane
 - [Poppler](https://poppler.freedesktop.org/) (`pdftoppm` and `pdfinfo`)
 - A Rust toolchain to build
@@ -23,12 +27,14 @@ A PDF viewer for iTerm2 that also works inside tmux, with flicker-free live relo
 ```sh
 brew install poppler
 cargo build --release
-cp target/release/pappy ~/.local/bin/   # or anywhere on $PATH
+install -m 755 target/release/pappy ~/.local/bin/   # or anywhere on $PATH
 ```
+
+Use `install` (or `rm` the old binary first) rather than `cp`: on macOS, overwriting an existing binary in place leaves it with a stale code signature, and it gets killed on launch (`zsh: killed`).
 
 ### tmux (optional)
 
-pappy works directly in iTerm2. To run it inside tmux, enable passthrough in `~/.tmux.conf`:
+pappy works directly in a supported terminal. To run it inside tmux, enable passthrough in `~/.tmux.conf`:
 
 ```tmux
 set -g allow-passthrough all
@@ -42,7 +48,7 @@ let g:vimtex_view_method = 'general'
 let g:vimtex_view_general_viewer = 'tmux split-window -h -l 45% pappy'
 ```
 
-That snippet opens pappy in a tmux split. Without tmux, run `pappy main.pdf` in another iTerm2 pane or tab. It reloads on every latexmk build.
+That snippet opens pappy in a tmux split. Without tmux, run `pappy main.pdf` in another terminal pane or tab. It reloads on every latexmk build.
 
 ## Documentation
 

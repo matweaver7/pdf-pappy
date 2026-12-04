@@ -95,6 +95,15 @@ pub fn unrotate_window(r: PxRect, q: u8, wu: u32, hu: u32) -> PxRect {
     }
 }
 
+/// Direction of a `hjkl` / arrow-key scroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fit {
     Page,
@@ -242,9 +251,75 @@ impl View {
     /// Pan by a fraction of the visible viewport. Clamped so it never drifts
     /// past the content edges.
     pub fn pan(&mut self, dx: f64, dy: f64, l: &Layout) {
-        let cx = self.cx + dx * l.view_w / l.content_w;
-        let cy = self.cy + dy * l.view_h / l.content_h;
+        // Start from the clamped centre: after landing at the bottom of a page
+        // `cy` is 1.0, which the layout shows as the bottom edge.
+        let (cx, cy) = self.clamped_centre(l);
+        let cx = cx + dx * l.view_w / l.content_w;
+        let cy = cy + dy * l.view_h / l.content_h;
         (self.cx, self.cy) = clamp_centre(cx, cy, l.content_w, l.content_h, l.view_w, l.view_h);
+    }
+
+    fn clamped_centre(&self, l: &Layout) -> (f64, f64) {
+        clamp_centre(
+            self.cx,
+            self.cy,
+            l.content_w,
+            l.content_h,
+            l.view_w,
+            l.view_h,
+        )
+    }
+
+    /// `hjkl`: pan `step` (a fraction of the viewport, count applied) in `dir`
+    /// when the content overflows the pane that way, otherwise flip `n` pages.
+    ///
+    /// Vertically, a press at the bottom edge goes to the top of the next page
+    /// and a press at the top edge to the bottom of the previous one; a pan
+    /// that would overshoot stops at the edge first. Horizontally, panning
+    /// stops at the edges.
+    pub fn scroll(&mut self, dir: Dir, step: f64, n: usize, l: &Layout, n_pages: usize) {
+        // Sub-pixel slack so rounding never makes a fitted page "pannable".
+        const EPS: f64 = 1e-6;
+        let (_, cy) = self.clamped_centre(l);
+        match dir {
+            Dir::Left | Dir::Right if l.content_w <= l.view_w + 0.5 => {
+                self.flip(dir == Dir::Right, n, n_pages)
+            }
+            Dir::Left => self.pan(-step, 0.0, l),
+            Dir::Right => self.pan(step, 0.0, l),
+            Dir::Up | Dir::Down if l.content_h <= l.view_h + 0.5 => {
+                self.flip(dir == Dir::Down, n, n_pages)
+            }
+            Dir::Down => {
+                let bottom = 1.0 - l.view_h / 2.0 / l.content_h;
+                if cy >= bottom - EPS {
+                    self.goto(self.page.saturating_add(1), n_pages);
+                } else {
+                    self.pan(0.0, step, l);
+                }
+            }
+            Dir::Up => {
+                let top = l.view_h / 2.0 / l.content_h;
+                if cy <= top + EPS {
+                    if self.page > 0 {
+                        self.goto(self.page - 1, n_pages);
+                        self.cy = 1.0; // clamped to the bottom edge by the layout
+                    }
+                } else {
+                    self.pan(0.0, -step, l);
+                }
+            }
+        }
+    }
+
+    /// Flip `n` pages forward or back, landing at the top.
+    pub fn flip(&mut self, forward: bool, n: usize, n_pages: usize) {
+        let p = if forward {
+            self.page.saturating_add(n)
+        } else {
+            self.page.saturating_sub(n)
+        };
+        self.goto(p, n_pages);
     }
 
     /// Jump to `page` (0-based), clamped. New pages start at the top.
@@ -407,6 +482,128 @@ mod tests {
         assert!(l.content_h > 800.0);
         assert_eq!(l.window.y, 0);
         assert_eq!(l.window.h, 800);
+    }
+
+    fn lay(v: &View) -> Layout {
+        v.layout(LETTER, CropBox::FULL, G)
+    }
+
+    /// Scroll once in `dir` with the default 10% step.
+    fn scroll(v: &mut View, dir: Dir, n: usize) {
+        let l = lay(v);
+        v.scroll(dir, 0.1 * n as f64, n, &l, 10);
+    }
+
+    fn at_bottom(v: &View) -> bool {
+        let l = lay(v);
+        (l.window.y + l.window.h) as f64 >= l.content_h - 1.0
+    }
+
+    #[test]
+    fn scroll_flips_when_page_fits() {
+        let mut v = View::new(4); // fit page: no overflow either way
+        scroll(&mut v, Dir::Down, 1);
+        assert_eq!(v.page, 5);
+        scroll(&mut v, Dir::Right, 3);
+        assert_eq!(v.page, 8);
+        scroll(&mut v, Dir::Up, 1);
+        assert_eq!(v.page, 7);
+        scroll(&mut v, Dir::Left, 2);
+        assert_eq!(v.page, 5);
+    }
+
+    #[test]
+    fn scroll_sideways_flips_in_fill_width() {
+        let mut v = View::new(2);
+        v.set_fit(Fit::Width);
+        scroll(&mut v, Dir::Down, 1);
+        scroll(&mut v, Dir::Right, 1);
+        assert_eq!((v.page, v.cy), (3, 0.0), "next page, at the top");
+        scroll(&mut v, Dir::Left, 1);
+        assert_eq!(v.page, 2);
+    }
+
+    #[test]
+    fn scroll_down_pans_to_bottom_then_next_page() {
+        let mut v = View::new(2);
+        v.set_fit(Fit::Width);
+        let mut presses = 0;
+        while !at_bottom(&v) {
+            scroll(&mut v, Dir::Down, 1);
+            assert_eq!(v.page, 2, "no flip while there is page left");
+            presses += 1;
+            assert!(presses < 100);
+        }
+        assert!(presses > 1);
+        scroll(&mut v, Dir::Down, 1);
+        assert_eq!(v.page, 3);
+        assert_eq!(lay(&v).window.y, 0, "lands at the top");
+    }
+
+    #[test]
+    fn scroll_overshoot_stops_at_edge() {
+        let mut v = View::new(2);
+        v.set_fit(Fit::Width);
+        scroll(&mut v, Dir::Down, 50); // 5 viewports: far past the bottom
+        assert_eq!(v.page, 2);
+        assert!(at_bottom(&v));
+    }
+
+    #[test]
+    fn scroll_up_at_top_lands_at_bottom_of_previous() {
+        let mut v = View::new(3);
+        v.set_fit(Fit::Width);
+        scroll(&mut v, Dir::Up, 1);
+        assert_eq!(v.page, 2);
+        assert!(at_bottom(&v));
+        // The next press scrolls up straight away.
+        let y = lay(&v).window.y;
+        scroll(&mut v, Dir::Up, 1);
+        assert_eq!(v.page, 2);
+        assert!(lay(&v).window.y < y);
+    }
+
+    #[test]
+    fn scroll_stops_at_first_and_last_page() {
+        let mut v = View::new(0);
+        v.set_fit(Fit::Width);
+        scroll(&mut v, Dir::Up, 1);
+        assert_eq!((v.page, v.cy), (0, 0.0));
+        let mut v = View::new(9);
+        v.set_fit(Fit::Width);
+        scroll(&mut v, Dir::Down, 50);
+        scroll(&mut v, Dir::Down, 1);
+        assert_eq!(v.page, 9);
+        assert!(at_bottom(&v));
+    }
+
+    #[test]
+    fn scroll_sideways_stops_at_edges_when_zoomed() {
+        let mut v = View::new(2);
+        v.set_fit(Fit::Width);
+        v.zoom_by(2.0);
+        for _ in 0..50 {
+            scroll(&mut v, Dir::Right, 1);
+        }
+        assert_eq!(v.page, 2);
+        let l = lay(&v);
+        assert!((l.window.x + l.window.w) as f64 >= l.content_w - 1.0);
+        for _ in 0..50 {
+            scroll(&mut v, Dir::Left, 1);
+        }
+        assert_eq!((v.page, lay(&v).window.x), (2, 0));
+    }
+
+    #[test]
+    fn flip_keeps_sideways_position() {
+        let mut v = View::new(2);
+        v.set_fit(Fit::Width);
+        v.zoom_by(2.0);
+        scroll(&mut v, Dir::Right, 3);
+        scroll(&mut v, Dir::Down, 3);
+        let cx = v.cx;
+        v.flip(false, 1, 10);
+        assert_eq!((v.page, v.cx, v.cy), (1, cx, 0.0));
     }
 
     #[test]
