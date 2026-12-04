@@ -76,4 +76,7 @@
 .env.*
 
 # --- Debug logs ---
-pdfview.log
+pappy.log
+
+# Test fixtures are small and needed by `cargo test`
+!tests/fixtures/*.pdf
