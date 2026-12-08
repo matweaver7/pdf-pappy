@@ -10,7 +10,8 @@ use crate::keys::{Action, Edge, HELP, Key, Parser};
 use crate::nav::{Dest, LinkTarget, NavData, NavSource};
 use crate::outline::{self, Popup};
 use crate::pdf::Rasterizer;
-use crate::render::{Done, FrameKey, Job, Pool};
+use crate::render::{self, Done, FrameKey, Gray, Job, Pixels, Pool, PreviewKey};
+use crate::reply::{Feed, ReplyFilter};
 use crate::term::{self, CellOverride, LineStyle};
 use crate::view::{CropBox, Fit, Geometry, Layout, View};
 use crate::watch::{DocEvent, Document, Loader};
@@ -28,9 +29,31 @@ use std::time::{Duration, Instant};
 pub struct Config {
     pub file_name: String,
     pub encoder: Encoder,
+    /// How images get to the terminal at startup.
+    pub transport: Transport,
     pub cells: CellOverride,
     pub warning: Option<&'static str>,
     pub pan_step: f64,
+}
+
+/// How image data reaches the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// Raw RGB in a temp file the terminal reads and deletes (kitty `t=t`):
+    /// only the file name crosses the connection. Needs a kitty-protocol
+    /// terminal on this machine.
+    File,
+    /// PNGs through the terminal connection.
+    Inline,
+}
+
+/// An image upload the terminal hasn't confirmed reading yet.
+struct Pending {
+    id: u32,
+    sent: Instant,
+    /// For `Transport::File`: the temp file, which the terminal deletes once
+    /// it has read it. `None`: an inline upload waiting for its reply.
+    file: Option<std::path::PathBuf>,
 }
 
 struct Shown {
@@ -38,6 +61,8 @@ struct Shown {
     layout: Layout,
     /// Which of `KITTY_IDS` the frame was sent as.
     id: u32,
+    /// A small grey preview frame, to be replaced by the full one.
+    preview: bool,
 }
 
 enum Msg {
@@ -65,7 +90,7 @@ pub struct App {
     done_rx: Receiver<Done>,
     doc_rx: Receiver<DocEvent>,
     loader: Loader,
-    cache: LruCache<FrameKey, Arc<Vec<u8>>>,
+    cache: LruCache<FrameKey, Arc<Pixels>>,
     crops: HashMap<(u64, usize), CropBox>,
     shown: Option<Shown>,
     need_clear: bool,
@@ -84,9 +109,41 @@ pub struct App {
     /// Label cells to blank before the next image is emitted.
     blank_queue: Vec<(u16, u16, usize)>,
     quit: Arc<AtomicBool>,
+    /// Takes the terminal's replies out of the key stream.
+    replies: ReplyFilter,
+    /// The image upload to wait for before sending another.
+    awaiting: Option<Pending>,
+    transport: Transport,
+    /// Uploads in a row that timed out with no reply. At `ACK_GIVE_UP`, stop
+    /// waiting for replies: this terminal doesn't send them.
+    unacked: u32,
+    /// Small grey whole pages that preview frames are cropped from.
+    previews: LruCache<PreviewKey, Arc<Gray>>,
+    /// When the last motion key (`hjkl`, page flips, …) was applied.
+    last_motion: Option<Instant>,
+    /// A motion key is being held (or tapped fast): show preview frames.
+    moving: bool,
+    /// When the last preview frame was sent.
+    preview_sent: Option<Instant>,
 }
 
 const FLASH: Duration = Duration::from_millis(1500);
+
+/// How long to hold the next frame back waiting for the last one's reply.
+const ACK_TIMEOUT: Duration = Duration::from_millis(750);
+const ACK_GIVE_UP: u32 = 3;
+/// A terminal on this machine reads a temp file within milliseconds; one
+/// still there after this can't see our files (ssh) or doesn't do `t=t`.
+const FILE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Most memory the frame cache may hold (raw frames are ~5MB each).
+const CACHE_BYTES: usize = 96 << 20;
+
+/// Motion keys closer together than this count as holding the key down
+/// (key repeat); moving ends once none has arrived for this long.
+const REPEAT_GAP: Duration = Duration::from_millis(200);
+/// While moving, preview frames go out at most this often (~15 fps), and
+/// never before the terminal has read the previous one.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(66);
 
 impl App {
     #[allow(clippy::too_many_arguments)]
@@ -105,6 +162,7 @@ impl App {
         let geom = term::geometry(cfg.cells, true)?;
         let parser = Parser::new(cfg.pan_step);
         let msg = cfg.warning.map(|w| Msg::Sticky(w.to_string()));
+        let transport = cfg.transport;
         Ok(App {
             cfg,
             doc,
@@ -130,25 +188,46 @@ impl App {
             labels_drawn: Vec::new(),
             blank_queue: Vec::new(),
             quit,
+            replies: ReplyFilter::default(),
+            awaiting: None,
+            transport,
+            unacked: 0,
+            previews: LruCache::new(NonZeroUsize::new(6).expect("nonzero")),
+            last_motion: None,
+            moving: false,
+            preview_sent: None,
         })
     }
 
     pub fn run(&mut self) -> Result<()> {
         let mut out = BufWriter::with_capacity(1 << 20, std::io::stdout());
         while !self.quit.load(Ordering::Relaxed) {
+            let tick = Instant::now();
             if self.dirty {
                 self.dirty = false;
                 self.schedule();
             }
             self.present(&mut out)?;
+            let work = tick.elapsed();
+            if work > Duration::from_millis(8) {
+                trace!(
+                    "SLOW tick: schedule+present took {:.1}ms",
+                    work.as_secs_f64() * 1000.0
+                );
+            }
 
             if event::poll(Duration::from_millis(15))? {
                 // Drain everything that's queued so key repeat doesn't lag.
+                let mut n = 0;
                 loop {
                     self.on_event(event::read()?);
+                    n += 1;
                     if !event::poll(Duration::ZERO)? {
                         break;
                     }
+                }
+                if n > 1 {
+                    trace!("drained {n} events in one tick");
                 }
             }
             while let Ok(done) = self.done_rx.try_recv() {
@@ -156,6 +235,11 @@ impl App {
             }
             while let Ok(ev) = self.doc_rx.try_recv() {
                 self.on_doc(ev);
+            }
+            if self.moving && self.last_motion.is_some_and(|t| t.elapsed() > REPEAT_GAP) {
+                trace!("motion settled: full quality");
+                self.moving = false;
+                self.dirty = true;
             }
             if let Some(Msg::Flash(_, t)) = &self.msg
                 && t.elapsed() > FLASH
@@ -192,6 +276,7 @@ impl App {
 
     /// Build the job list: current page first, then neighbours.
     fn schedule(&mut self) {
+        let _s = span!("schedule");
         let n = self.doc.pages.len();
         let mut views = vec![self.view.clone()];
         for p in [self.view.page + 1, self.view.page.wrapping_sub(1)] {
@@ -215,10 +300,21 @@ impl App {
         let mut jobs = Vec::new();
         for v in &views {
             match self.target(v) {
+                Some((key, _)) if self.moving => {
+                    let key = PreviewKey::of(&key);
+                    let job = Job::Preview {
+                        key,
+                        path: self.doc.snapshot.clone(),
+                    };
+                    if !self.previews.contains(&key) && !jobs.contains(&job) {
+                        jobs.push(job);
+                    }
+                }
                 Some((key, _)) if self.cache.contains(&key) => {}
                 Some((key, _)) => jobs.push(Job::Frame {
                     key,
                     path: self.doc.snapshot.clone(),
+                    raw: self.transport == Transport::File,
                 }),
                 None => jobs.push(Job::Crop {
                     generation: self.doc.generation,
@@ -242,6 +338,19 @@ impl App {
 
     fn apply(&mut self, a: Action) {
         let n = self.doc.pages.len();
+        let motion = matches!(a, Action::Next(_) | Action::Prev(_) | Action::Scroll { .. });
+        if motion {
+            let now = Instant::now();
+            let repeat = self.last_motion.is_some_and(|t| now - t < REPEAT_GAP);
+            if repeat && !self.moving {
+                trace!("motion started: preview frames");
+            }
+            self.moving |= repeat;
+            self.last_motion = Some(now);
+        } else {
+            self.moving = false;
+            self.last_motion = None;
+        }
         match a {
             Action::Next(k) => self.view.flip(true, k, n),
             Action::Prev(k) => self.view.flip(false, k, n),
@@ -321,9 +430,36 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if let Event::Key(k) = &ev {
+            match self.replies.feed(k) {
+                Feed::Pass => {}
+                Feed::Swallowed => return,
+                Feed::Reply(r) => {
+                    trace!("terminal reply: id {:?} {}", r.id, r.message);
+                    if !r.ok() {
+                        trace!("image upload failed: {}", r.message);
+                    }
+                    if self
+                        .awaiting
+                        .as_ref()
+                        .is_some_and(|p| p.file.is_none() && r.id == Some(p.id))
+                    {
+                        self.awaiting = None;
+                    }
+                    self.unacked = 0;
+                    return;
+                }
+            }
+        }
         match ev {
+            // Normally Ctrl-C arrives as SIGINT (see term::keep_ctrl_c_signal);
+            // if it arrives as a key, it still quits from every mode.
+            Event::Key(k) if Key::from_event(k) == Some(Key::Ctrl('c')) => {
+                self.quit.store(true, Ordering::Relaxed);
+            }
             Event::Key(k) => {
                 if let Some(key) = Key::from_event(k) {
+                    crate::debug::key_pressed(&key);
                     self.on_key(key);
                 }
             }
@@ -417,10 +553,10 @@ impl App {
         let page = self.doc.pages[d.page];
         self.view.goto_dest(&d, n, page, crop, self.geom);
         if let Some((_, l)) = self.target(&self.view) {
-            crate::log(format_args!(
+            crate::trace!(
                 "jump to {d:?}: view top at y = {:.1} pt",
                 l.oy / l.content_h * page.h
-            ));
+            );
         }
         self.dirty = true;
     }
@@ -531,9 +667,37 @@ impl App {
 
     fn on_done(&mut self, done: Done) {
         match done {
-            Done::Frame { key, png } => match png {
-                Ok(png) => {
-                    self.cache.put(key, png);
+            Done::Preview { key, page } => match page {
+                Ok(page) => {
+                    trace!("done preview p{} {}x{}", key.page + 1, page.w, page.h);
+                    self.previews.put(key, page);
+                }
+                Err(e) => trace!("preview p{} failed: {e:#}", key.page + 1),
+            },
+            Done::Frame { key, frame } => match frame {
+                Ok(frame) => {
+                    let current = self.target(&self.view).is_some_and(|(k, _)| k == key);
+                    trace!(
+                        "done frame p{} y{} {}KB {}{}",
+                        key.page + 1,
+                        key.window.y,
+                        frame.size() / 1024,
+                        if matches!(*frame, Pixels::Raw(_)) {
+                            "raw"
+                        } else {
+                            "png"
+                        },
+                        if current {
+                            " (current view)"
+                        } else {
+                            " (prefetch/stale)"
+                        }
+                    );
+                    // A frame rendered for the other transport is no use.
+                    let raw = matches!(*frame, Pixels::Raw(_));
+                    if raw == (self.transport == Transport::File) {
+                        self.cache_put(key, frame);
+                    }
                 }
                 Err(e) => {
                     if key.generation == self.doc.generation && key.page == self.view.page {
@@ -632,9 +796,28 @@ impl App {
             wrote = true;
         }
         let mut image_written = false;
-        if let Some((key, layout)) = self.target(&self.view) {
-            let is_shown = self.shown.as_ref().is_some_and(|s| s.key == key);
-            if !is_shown && let Some(png) = self.cache.get(&key).cloned() {
+        // One upload in flight at a time. Inside tmux our writes never block
+        // (tmux queues everything for the outer terminal), so without this a
+        // burst of keys queues one full image per key and the terminal draws
+        // them all in turn. Waiting for the reply instead collapses the burst
+        // into a single frame of wherever the view ends up.
+        self.check_pending();
+        if self.awaiting.is_none()
+            && let Some((key, layout)) = self.target(&self.view)
+        {
+            let frame = if self.moving {
+                self.preview_frame(&key)
+            } else {
+                self.full_frame(&key)
+            };
+            if let Some((frame, preview)) = frame {
+                let _s = span!(
+                    "paint",
+                    "p{} y{}{}",
+                    key.page + 1,
+                    key.window.y,
+                    if preview { " preview" } else { "" }
+                );
                 let same_place = self.shown.as_ref().is_some_and(|s| {
                     let a = &s.layout;
                     (a.col0, a.row0, a.img_cols, a.img_rows)
@@ -660,11 +843,63 @@ impl App {
                     KITTY_IDS[0]
                 };
                 let enc = self.cfg.encoder;
-                out.write_all(&enc.image(&png, layout.img_cols, layout.img_rows, at, id))?;
+                let (bytes, pending) = match &*frame {
+                    Pixels::Raw(rgb) => {
+                        let file = {
+                            let _s = span!("  write temp file", "{}KB", rgb.data.len() / 1024);
+                            crate::graphics::write_temp(&rgb.data)
+                        };
+                        let file = match file {
+                            Ok(f) => f,
+                            Err(e) => {
+                                trace!("can't write temp file ({e}): sending images inline");
+                                self.go_inline();
+                                return Ok(());
+                            }
+                        };
+                        let bytes = enc.image_file(
+                            &file,
+                            rgb.w,
+                            rgb.h,
+                            layout.img_cols,
+                            layout.img_rows,
+                            at,
+                            id,
+                        );
+                        (bytes, Some(Some(file)))
+                    }
+                    Pixels::Png(png) => {
+                        // Replies inside tmux go to the focused pane; only ask
+                        // for one when that's us.
+                        let ack = enc.acks()
+                            && self.unacked < ACK_GIVE_UP
+                            && (!enc.tmux || crate::env::replies_reach_pane());
+                        let _s = span!("  encode image", "{}KB png", png.len() / 1024);
+                        let bytes = enc.image(png, layout.img_cols, layout.img_rows, at, id, ack);
+                        (bytes, ack.then_some(None))
+                    }
+                };
+                trace!("  image escape: {}KB", bytes.len() / 1024);
+                out.write_all(&bytes)?;
                 if let Some(old) = prev {
                     out.write_all(&enc.release(old))?;
                 }
-                self.shown = Some(Shown { key, layout, id });
+                self.shown = Some(Shown {
+                    key,
+                    layout,
+                    id,
+                    preview,
+                });
+                if preview {
+                    self.preview_sent = Some(Instant::now());
+                }
+                if let Some(file) = pending {
+                    self.awaiting = Some(Pending {
+                        id,
+                        sent: Instant::now(),
+                        file,
+                    });
+                }
                 self.status_cache.clear();
                 wrote = true;
                 image_written = true;
@@ -694,9 +929,106 @@ impl App {
             wrote = true;
         }
         if wrote {
+            let _s = span!("  flush");
             out.flush()?;
         }
+        if image_written {
+            crate::debug::frame_painted();
+        }
         Ok(())
+    }
+
+    /// Settle the upload in flight, if the terminal has read it or we've
+    /// waited long enough.
+    fn check_pending(&mut self) {
+        let Some(p) = &self.awaiting else {
+            return;
+        };
+        let waited = p.sent.elapsed();
+        match &p.file {
+            Some(file) if !file.exists() => {
+                trace!("  terminal read image {} after {waited:?}", p.id);
+                self.awaiting = None;
+            }
+            Some(file) if waited > FILE_TIMEOUT => {
+                let _ = std::fs::remove_file(file);
+                self.awaiting = None;
+                if self.cfg.encoder.tmux && !crate::env::any_client_attached() {
+                    // Nobody to read it. Paint again when someone attaches.
+                    trace!("temp file unread, but no tmux client attached");
+                    self.shown = None;
+                } else {
+                    trace!("terminal didn't read the temp file: sending images inline");
+                    self.go_inline();
+                }
+            }
+            Some(_) => {}
+            None if waited > ACK_TIMEOUT => {
+                self.unacked += 1;
+                trace!(
+                    "no reply to image upload after {ACK_TIMEOUT:?} ({} in a row)",
+                    self.unacked
+                );
+                self.awaiting = None;
+            }
+            None => {}
+        }
+    }
+
+    /// Switch to `Transport::Inline` for good, and repaint.
+    fn go_inline(&mut self) {
+        self.transport = Transport::Inline;
+        self.cache.clear();
+        self.shown = None;
+        self.dirty = true;
+    }
+
+    fn cache_put(&mut self, key: FrameKey, frame: Arc<Pixels>) {
+        self.cache.put(key, frame);
+        while self.cache.len() > 1
+            && self.cache.iter().map(|(_, f)| f.size()).sum::<usize>() > CACHE_BYTES
+        {
+            self.cache.pop_lru();
+        }
+    }
+
+    /// The full frame for `key`, if it's rendered and not already up.
+    fn full_frame(&mut self, key: &FrameKey) -> Option<(Arc<Pixels>, bool)> {
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|s| s.key == *key && !s.preview)
+        {
+            return None;
+        }
+        let frame = self.cache.get(key).cloned();
+        if frame.is_none() {
+            trace_once_per_key(key);
+        }
+        Some((frame?, false))
+    }
+
+    /// A preview frame for `key`, if one is due: nothing for this view is up
+    /// yet, `PREVIEW_INTERVAL` has passed, and its page's preview is rendered.
+    fn preview_frame(&mut self, key: &FrameKey) -> Option<(Arc<Pixels>, bool)> {
+        if self.shown.as_ref().is_some_and(|s| s.key == *key) {
+            return None;
+        }
+        if self
+            .preview_sent
+            .is_some_and(|t| t.elapsed() < PREVIEW_INTERVAL)
+        {
+            return None;
+        }
+        let page = self.previews.get(&PreviewKey::of(key))?.clone();
+        let _s = span!("  preview crop");
+        match render::preview_frame(&page, key, self.transport == Transport::File) {
+            Ok(frame) => Some((Arc::new(frame), true)),
+            Err(e) => {
+                trace!("preview frame failed: {e:#}");
+                None
+            }
+        }
     }
 
     fn present_outline(&mut self, out: &mut impl Write) -> Result<()> {
@@ -832,4 +1164,30 @@ fn open_uri(uri: &str) -> std::io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        crate::graphics::remove_temp_files();
+    }
+}
+
+/// Log "waiting on render" once per frame key, not once per 15ms tick.
+fn trace_once_per_key(key: &FrameKey) {
+    #[cfg(any(debug_assertions, feature = "trace"))]
+    {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<FrameKey>> = Mutex::new(None);
+        if let Ok(mut last) = LAST.lock()
+            && *last != Some(*key)
+        {
+            *last = Some(*key);
+            trace!(
+                "cache MISS p{} y{}: waiting on render",
+                key.page + 1,
+                key.window.y
+            );
+        }
+    }
+    let _ = key;
 }

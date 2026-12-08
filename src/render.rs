@@ -48,10 +48,77 @@ impl FrameKey {
     }
 }
 
+/// Preview frames (shown while a motion key is held) are rendered at this
+/// fraction of the full frame's resolution.
+pub const PREVIEW_SHRINK: f64 = 3.0;
+
+/// A whole page rasterized small and grey, which preview frames are cropped
+/// from: holding `j` then needs one `pdftoppm` run per page, not per frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PreviewKey {
+    pub generation: u64,
+    pub page: usize,
+    /// The *full* frame's DPI; the page is rasterized at this over
+    /// `PREVIEW_SHRINK`.
+    pub dpi_milli: u64,
+}
+
+impl PreviewKey {
+    pub fn of(key: &FrameKey) -> Self {
+        PreviewKey {
+            generation: key.generation,
+            page: key.page,
+            dpi_milli: key.dpi_milli,
+        }
+    }
+    fn dpi(&self) -> f64 {
+        self.dpi_milli as f64 / 1000.0 / PREVIEW_SHRINK
+    }
+}
+
+/// An 8-bit greyscale raster.
+pub struct Gray {
+    pub w: u32,
+    pub h: u32,
+    pub data: Vec<u8>,
+}
+
+/// A rendered frame, in the form it will be sent.
+pub enum Pixels {
+    /// Raw 8-bit RGB, written to a temp file the terminal reads itself.
+    Raw(Rgb),
+    /// A PNG sent through the terminal connection.
+    Png(Vec<u8>),
+}
+
+impl Pixels {
+    /// Bytes held in memory.
+    pub fn size(&self) -> usize {
+        match self {
+            Pixels::Raw(rgb) => rgb.data.len(),
+            Pixels::Png(png) => png.len(),
+        }
+    }
+
+    fn from_rgb(rgb: Rgb, raw: bool) -> Result<Pixels> {
+        Ok(if raw {
+            Pixels::Raw(rgb)
+        } else {
+            Pixels::Png(encode_png(&rgb)?)
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Job {
     Frame {
         key: FrameKey,
+        path: PathBuf,
+        /// Keep it as raw RGB (`Pixels::Raw`) instead of encoding a PNG.
+        raw: bool,
+    },
+    Preview {
+        key: PreviewKey,
         path: PathBuf,
     },
     Crop {
@@ -69,7 +136,11 @@ pub enum Job {
 pub enum Done {
     Frame {
         key: FrameKey,
-        png: Result<Arc<Vec<u8>>>,
+        frame: Result<Arc<Pixels>>,
+    },
+    Preview {
+        key: PreviewKey,
+        page: Result<Arc<Gray>>,
     },
     Crop {
         generation: u64,
@@ -107,12 +178,12 @@ impl Pool {
         };
         let shared = Arc::new((Mutex::new(queue), Condvar::new()));
         let workers = (0..n)
-            .map(|_| {
+            .map(|i| {
                 let shared = shared.clone();
                 let raster = raster.clone();
                 let nav = nav.clone();
                 let tx = tx.clone();
-                std::thread::spawn(move || {
+                let worker = move || {
                     while let Some(job) = next_job(&shared) {
                         let done = run(&*raster, &*nav, job.clone());
                         if let Ok(mut q) = shared.0.lock()
@@ -124,7 +195,11 @@ impl Pool {
                             return;
                         }
                     }
-                })
+                };
+                std::thread::Builder::new()
+                    .name(format!("render{i}"))
+                    .spawn(worker)
+                    .expect("spawn render worker")
             })
             .collect();
         Pool { shared, workers }
@@ -136,6 +211,13 @@ impl Pool {
         let (lock, cv) = &*self.shared;
         let mut q = lock.lock().expect("queue poisoned");
         jobs.retain(|j| !q.running.contains(j));
+        crate::trace!(
+            "set_jobs: {} queued (dropping {} stale), {} running: {}",
+            jobs.len(),
+            q.jobs.len(),
+            q.running.len(),
+            jobs.iter().map(describe).collect::<Vec<_>>().join(", ")
+        );
         q.jobs = jobs;
         cv.notify_all();
     }
@@ -172,24 +254,48 @@ fn next_job(shared: &(Mutex<Queue>, Condvar)) -> Option<Job> {
 
 fn run(raster: &dyn Rasterizer, nav: &dyn NavSource, job: Job) -> Done {
     match job {
-        Job::Frame { key, path } => {
-            let png = raster
-                .render(&path, key.page + 1, key.dpi(), Some(key.window))
-                .and_then(|rgb| {
-                    let mut rgb = rotate(rgb, key.rotation);
-                    if key.invert {
-                        invert(&mut rgb);
-                    }
-                    encode_png(&rgb)
-                })
-                .map(Arc::new);
-            Done::Frame { key, png }
+        Job::Frame { key, path, raw } => {
+            let _s = span!(
+                "job frame",
+                "p{} {:.0}dpi {:?}",
+                key.page + 1,
+                key.dpi(),
+                key.window
+            );
+            let frame = {
+                let _s = span!("  pdftoppm");
+                raster.render(&path, key.page + 1, key.dpi(), Some(key.window))
+            }
+            .and_then(|rgb| {
+                let _s = span!(
+                    "  postprocess",
+                    "{}x{}{}",
+                    rgb.w,
+                    rgb.h,
+                    if raw { " raw" } else { " +png" }
+                );
+                let mut rgb = rotate(rgb, key.rotation);
+                if key.invert {
+                    invert(&mut rgb);
+                }
+                Pixels::from_rgb(rgb, raw)
+            })
+            .map(Arc::new);
+            Done::Frame { key, frame }
+        }
+        Job::Preview { key, path } => {
+            let _s = span!("job preview", "p{} {:.0}dpi", key.page + 1, key.dpi());
+            let page = raster
+                .render(&path, key.page + 1, key.dpi(), None)
+                .map(|rgb| Arc::new(to_gray(&rgb)));
+            Done::Preview { key, page }
         }
         Job::Crop {
             generation,
             page,
             path,
         } => {
+            let _s = span!("job crop", "p{}", page + 1);
             let crop = raster
                 .render(&path, page + 1, CROP_DPI, None)
                 .map(|rgb| detect_crop(&rgb));
@@ -199,10 +305,26 @@ fn run(raster: &dyn Rasterizer, nav: &dyn NavSource, job: Job) -> Done {
                 crop,
             }
         }
-        Job::Nav { generation, path } => Done::Nav {
-            generation,
-            nav: crate::nav::extract_isolated(nav, &path),
-        },
+        Job::Nav { generation, path } => {
+            let _s = span!("job nav", "gen {generation}");
+            Done::Nav {
+                generation,
+                nav: crate::nav::extract_isolated(nav, &path),
+            }
+        }
+    }
+}
+
+/// Short job label for the debug log.
+#[cfg_attr(not(any(debug_assertions, feature = "trace")), allow(dead_code))]
+fn describe(j: &Job) -> String {
+    match j {
+        Job::Frame { key, .. } => {
+            format!("frame p{} y{}+{}", key.page + 1, key.window.y, key.window.h)
+        }
+        Job::Preview { key, .. } => format!("preview p{}", key.page + 1),
+        Job::Crop { page, .. } => format!("crop p{}", page + 1),
+        Job::Nav { .. } => "nav".into(),
     }
 }
 
@@ -256,15 +378,81 @@ pub fn rotate(rgb: Rgb, q: u8) -> Rgb {
     }
 }
 
+pub fn to_gray(rgb: &Rgb) -> Gray {
+    let data = rgb
+        .data
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|p| ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000) as u8)
+        .collect();
+    Gray {
+        w: rgb.w,
+        h: rgb.h,
+        data,
+    }
+}
+
+/// The preview frame for `key`: its window cut out of the small grey `page`,
+/// then rotated and inverted like a full frame. Cheap enough for the main
+/// thread (a few hundred thousand pixels at most).
+pub fn preview_frame(page: &Gray, key: &FrameKey, raw: bool) -> Result<Pixels> {
+    let s = 1.0 / PREVIEW_SHRINK;
+    let w = key.window;
+    let clamp_x = |v: f64| (v.max(0.0) as u32).min(page.w);
+    let clamp_y = |v: f64| (v.max(0.0) as u32).min(page.h);
+    let (x0, y0) = (
+        clamp_x((w.x as f64 * s).floor()),
+        clamp_y((w.y as f64 * s).floor()),
+    );
+    let x1 = clamp_x(((w.x + w.w) as f64 * s).ceil())
+        .max(x0 + 1)
+        .min(page.w);
+    let y1 = clamp_y(((w.y + w.h) as f64 * s).ceil())
+        .max(y0 + 1)
+        .min(page.h);
+    let (cw, ch) = (x1.saturating_sub(x0).max(1), y1.saturating_sub(y0).max(1));
+    // Through RGB so rotation and inversion are shared with full frames.
+    let mut data = Vec::with_capacity((cw * ch * 3) as usize);
+    for y in y0..y0 + ch {
+        for x in x0..x0 + cw {
+            let v = page
+                .data
+                .get((y * page.w + x) as usize)
+                .copied()
+                .unwrap_or(255);
+            data.extend_from_slice(&[v, v, v]);
+        }
+    }
+    let mut rgb = rotate(Rgb { w: cw, h: ch, data }, key.rotation);
+    if key.invert {
+        invert(&mut rgb);
+    }
+    Pixels::from_rgb(rgb, raw)
+}
+
+/// PNG for sending through the terminal connection, where every byte counts:
+/// greyscale when no pixel has colour (lossless, a third of the data), and
+/// default compression (about a quarter smaller than fast, for more CPU on a
+/// worker thread).
 pub fn encode_png(rgb: &Rgb) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(rgb.data.len() / 4);
+    let px = rgb.data.as_chunks::<3>().0;
+    let grey = px.iter().all(|p| p[0] == p[1] && p[1] == p[2]);
+    let gray_data: Vec<u8>;
+    let (color, data) = if grey {
+        gray_data = px.iter().map(|p| p[0]).collect();
+        (png::ColorType::Grayscale, &gray_data[..])
+    } else {
+        (png::ColorType::Rgb, &rgb.data[..])
+    };
+    let mut out = Vec::with_capacity(data.len() / 4);
     {
         let mut enc = png::Encoder::new(&mut out, rgb.w, rgb.h);
-        enc.set_color(png::ColorType::Rgb);
+        enc.set_color(color);
         enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
+        enc.set_compression(png::Compression::Balanced);
         let mut w = enc.write_header()?;
-        w.write_image_data(&rgb.data)?;
+        w.write_image_data(data)?;
     }
     Ok(out)
 }
@@ -309,6 +497,75 @@ mod tests {
             h,
             data: vec![255; (w * h * 3) as usize],
         }
+    }
+
+    fn decode_gray(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        let mut r = png::Decoder::new(std::io::Cursor::new(png))
+            .read_info()
+            .unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        let info = r.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Grayscale);
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
+    fn png_of(p: Pixels) -> Vec<u8> {
+        match p {
+            Pixels::Png(png) => png,
+            Pixels::Raw(_) => panic!("expected a PNG"),
+        }
+    }
+
+    fn frame(x: u32, y: u32, w: u32, h: u32, rotation: u8) -> FrameKey {
+        FrameKey::new(1, 0, 150.0, PxRect { x, y, w, h }, false, rotation)
+    }
+
+    /// 10x10 grey page whose pixel (x, y) has value y * 10 + x.
+    fn ramp() -> Gray {
+        Gray {
+            w: 10,
+            h: 10,
+            data: (0..100).map(|i| i as u8).collect(),
+        }
+    }
+
+    #[test]
+    fn to_gray_uses_luma() {
+        let rgb = Rgb {
+            w: 2,
+            h: 1,
+            data: vec![255, 255, 255, 255, 0, 0],
+        };
+        assert_eq!(to_gray(&rgb).data, vec![255, 76]);
+    }
+
+    #[test]
+    fn preview_crops_the_scaled_window() {
+        // Full-res window (6, 9) 9x6 is (2, 3) 3x2 at a third of the size.
+        let (w, h, px) = decode_gray(&png_of(
+            preview_frame(&ramp(), &frame(6, 9, 9, 6, 0), false).unwrap(),
+        ));
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(px, vec![32, 33, 34, 42, 43, 44]);
+    }
+
+    #[test]
+    fn preview_window_past_the_edge_is_clamped() {
+        let (w, h, _) = decode_gray(&png_of(
+            preview_frame(&ramp(), &frame(27, 27, 30, 30, 0), false).unwrap(),
+        ));
+        assert_eq!((w, h), (1, 1));
+    }
+
+    #[test]
+    fn preview_is_rotated() {
+        // A 3x1 strip turned a quarter clockwise becomes 1x3.
+        let (w, h, px) = decode_gray(&png_of(
+            preview_frame(&ramp(), &frame(0, 0, 9, 3, 1), false).unwrap(),
+        ));
+        assert_eq!((w, h), (1, 3));
+        assert_eq!(px, vec![0, 1, 2]);
     }
 
     #[test]

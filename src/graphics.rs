@@ -6,6 +6,9 @@
 use crate::diacritics::DIACRITICS;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const ESC: u8 = 0x1b;
 const BEL: u8 = 0x07;
@@ -59,11 +62,56 @@ impl Encoder {
     /// For kitty, the image data goes through passthrough with no position;
     /// it is shown by placeholder characters written as ordinary text at `at`
     /// in pane coordinates, which tmux handles like any other text.
-    pub fn image(&self, png: &[u8], cols: u16, rows: u16, at: (u16, u16), id: u32) -> Vec<u8> {
+    ///
+    /// `ack` asks a kitty terminal to reply once it has read the image (see
+    /// `acks`). Only ask when the reply will come back to us: inside tmux it
+    /// goes to whichever pane is focused, typed in as keys.
+    pub fn image(
+        &self,
+        png: &[u8],
+        cols: u16,
+        rows: u16,
+        at: (u16, u16),
+        id: u32,
+        ack: bool,
+    ) -> Vec<u8> {
         match self.protocol {
             Protocol::Iterm => self.iterm_image(png, cols, rows, at),
-            Protocol::Kitty => self.kitty_image(png, cols, rows, at, id),
+            Protocol::Kitty => self.kitty_image(png, cols, rows, at, id, ack),
         }
+    }
+
+    /// Whether `image` uploads get a reply (`reply::Reply`) once the terminal
+    /// has read them.
+    pub fn acks(&self) -> bool {
+        self.protocol == Protocol::Kitty
+    }
+
+    /// Like `image`, but the terminal reads the pixels (raw 8-bit RGB,
+    /// `w`×`h`) from the temp file `path` and then deletes it, so only the
+    /// path goes through the connection (kitty only; see `write_temp`). The
+    /// file disappearing is how we know the terminal has read the image, so
+    /// no reply is asked for.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image_file(
+        &self,
+        path: &Path,
+        w: u32,
+        h: u32,
+        cols: u16,
+        rows: u16,
+        at: (u16, u16),
+        id: u32,
+    ) -> Vec<u8> {
+        debug_assert_eq!(self.protocol, Protocol::Kitty);
+        let rows = rows.min(DIACRITICS.len() as u16);
+        let name = B64.encode(path.as_os_str().as_encoded_bytes());
+        let mut out = Vec::with_capacity(name.len() + 256);
+        let seq =
+            format!("\x1b_Ga=T,U=1,t=t,f=24,s={w},v={h},i={id},c={cols},r={rows},q=2;{name}\x1b\\");
+        self.wrap(&mut out, seq.as_bytes());
+        out.extend_from_slice(&placeholders(cols, rows, at, id));
+        out
     }
 
     /// Free the terminal-side image `id` (kitty only; empty for iTerm2,
@@ -84,7 +132,15 @@ impl Encoder {
         KITTY_IDS.iter().flat_map(|&id| self.release(id)).collect()
     }
 
-    fn kitty_image(&self, png: &[u8], cols: u16, rows: u16, at: (u16, u16), id: u32) -> Vec<u8> {
+    fn kitty_image(
+        &self,
+        png: &[u8],
+        cols: u16,
+        rows: u16,
+        at: (u16, u16),
+        id: u32,
+        ack: bool,
+    ) -> Vec<u8> {
         // Row numbers are encoded by diacritics, so the table caps the height.
         let rows = rows.min(DIACRITICS.len() as u16);
         let b64 = B64.encode(png);
@@ -93,12 +149,17 @@ impl Encoder {
         for (i, chunk) in chunks.iter().enumerate() {
             let more = u8::from(i + 1 < chunks.len());
             // a=T,U=1: transmit and create a virtual placement of cols×rows
-            // cells, shown wherever placeholders for `id` appear. q=2: no
-            // replies, which would otherwise arrive on stdin as keystrokes.
+            // cells, shown wherever placeholders for `id` appear. With `ack`,
+            // no q: the terminal replies `i={id};OK` once it has read the
+            // whole image, which paces uploads (see `App::present`); the
+            // reply arrives on stdin and `reply::ReplyFilter` takes it out of
+            // the key stream. Otherwise q=2: no replies at all. The first
+            // chunk's q applies to the whole upload.
+            let q = if ack { "" } else { ",q=2" };
             let keys = if i == 0 {
-                format!("a=T,U=1,f=100,i={id},c={cols},r={rows},q=2,m={more}")
+                format!("a=T,U=1,f=100,i={id},c={cols},r={rows}{q},m={more}")
             } else {
-                format!("q=2,m={more}")
+                format!("m={more}")
             };
             let mut seq = format!("\x1b_G{keys};").into_bytes();
             seq.extend_from_slice(chunk);
@@ -157,6 +218,41 @@ impl Encoder {
     }
 }
 
+/// Start of every temp file name. The kitty protocol only reads temp files
+/// whose name contains `tty-graphics-protocol`.
+const TEMP_PREFIX: &str = "tty-graphics-protocol-pappy-";
+
+/// Write `data` to a new temp file for `Encoder::image_file`. In `/tmp`, which
+/// the terminal accepts as a temp directory (a per-user `$TMPDIR` might
+/// differ between us, tmux and the terminal). Created exclusively and
+/// private to this user.
+pub fn write_temp(data: &[u8]) -> io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let path = PathBuf::from(format!("/tmp/{TEMP_PREFIX}{}-{n}.rgb", std::process::id()));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(data)?;
+    Ok(path)
+}
+
+/// Remove this process's temp files that the terminal never read.
+pub fn remove_temp_files() {
+    let mine = format!("{TEMP_PREFIX}{}-", std::process::id());
+    let Ok(dir) = std::fs::read_dir("/tmp") else {
+        return;
+    };
+    for e in dir.flatten() {
+        if e.file_name().to_string_lossy().starts_with(&mine) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Placeholder text for image `id`: one row of `cols` U+10EEEE per image row,
 /// coloured with `id`. The first cell of each row carries the row and column
 /// (0) diacritics; the rest inherit row, column+1 and id from their left
@@ -212,7 +308,7 @@ mod tests {
             tmux: false,
             multipart: false,
         };
-        let out = e.image(b"abc", 10, 5, (2, 3), KITTY_IDS[0]);
+        let out = e.image(b"abc", 10, 5, (2, 3), KITTY_IDS[0], false);
         let s = String::from_utf8(out).unwrap();
         assert_eq!(
             s,
@@ -228,7 +324,7 @@ mod tests {
             multipart: true,
         };
         let png = vec![0u8; CHUNK * 2]; // b64 ≈ 2.67 chunks → 3 parts
-        let out = e.image(&png, 4, 2, (9, 0), KITTY_IDS[0]);
+        let out = e.image(&png, 4, 2, (9, 0), KITTY_IDS[0], false);
         let s = String::from_utf8(out).unwrap();
         assert_eq!(s.matches("\x1bPtmux;").count(), 1 + 3 + 1);
         assert_eq!(s.matches("FilePart=").count(), 3);
@@ -252,14 +348,44 @@ mod tests {
     }
 
     #[test]
+    fn kitty_file_upload_names_the_file() {
+        let out = kitty(true).image_file(Path::new("/tmp/x"), 4, 2, 3, 1, (0, 0), 200);
+        let s = String::from_utf8(out).unwrap();
+        let name = B64.encode("/tmp/x");
+        assert!(s.starts_with(&format!(
+            "\x1bPtmux;\x1b\x1b_Ga=T,U=1,t=t,f=24,s=4,v=2,i=200,c=3,r=1,q=2;{name}\x1b\x1b\\\x1b\\"
+        )));
+    }
+
+    #[test]
+    fn temp_files_are_written_and_removed() {
+        let p = write_temp(b"abc").unwrap();
+        assert!(
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("tty-graphics-protocol")
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), b"abc");
+        remove_temp_files();
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn kitty_without_ack_asks_for_no_reply() {
+        let s = String::from_utf8(kitty(false).image(b"abc", 3, 2, (1, 4), 200, false)).unwrap();
+        assert!(s.starts_with("\x1b_Ga=T,U=1,f=100,i=200,c=3,r=2,q=2,m=0;"));
+    }
+
+    #[test]
     fn kitty_plain_small() {
-        let out = kitty(false).image(b"abc", 3, 2, (1, 4), 200);
+        let out = kitty(false).image(b"abc", 3, 2, (1, 4), 200, true);
         let s = String::from_utf8(out).unwrap();
         let p = '\u{10EEEE}';
         assert_eq!(
             s,
             format!(
-                "\x1b_Ga=T,U=1,f=100,i=200,c=3,r=2,q=2,m=0;YWJj\x1b\\\
+                "\x1b_Ga=T,U=1,f=100,i=200,c=3,r=2,m=0;YWJj\x1b\\\
                  \x1b[5;2H\x1b[38;5;200m{p}\u{305}\u{305}{p}{p}\x1b[39m\
                  \x1b[6;2H\x1b[38;5;200m{p}\u{30D}\u{305}{p}{p}\x1b[39m"
             )
@@ -269,11 +395,11 @@ mod tests {
     #[test]
     fn kitty_chunks_in_tmux() {
         let png = vec![0u8; CHUNK * 2]; // 3 chunks
-        let s = String::from_utf8(kitty(true).image(&png, 2, 1, (0, 0), 201)).unwrap();
+        let s = String::from_utf8(kitty(true).image(&png, 2, 1, (0, 0), 201, true)).unwrap();
         assert_eq!(s.matches("\x1bPtmux;").count(), 3);
-        assert!(s.starts_with("\x1bPtmux;\x1b\x1b_Ga=T,U=1,f=100,i=201,c=2,r=1,q=2,m=1;"));
-        assert_eq!(s.matches("\x1b\x1b_Gq=2,m=1;").count(), 1);
-        assert_eq!(s.matches("\x1b\x1b_Gq=2,m=0;").count(), 1);
+        assert!(s.starts_with("\x1bPtmux;\x1b\x1b_Ga=T,U=1,f=100,i=201,c=2,r=1,m=1;"));
+        assert_eq!(s.matches("\x1b\x1b_Gm=1;").count(), 1);
+        assert_eq!(s.matches("\x1b\x1b_Gm=0;").count(), 1);
         // Placeholders are plain text after the last envelope, not wrapped.
         let tail = s.rsplit("\x1b\\").next().unwrap();
         assert!(tail.starts_with("\x1b[1;1H\x1b[38;5;201m\u{10EEEE}"));
@@ -281,7 +407,7 @@ mod tests {
 
     #[test]
     fn kitty_rows_capped_by_diacritics() {
-        let s = String::from_utf8(kitty(false).image(b"a", 1, 400, (0, 0), 200)).unwrap();
+        let s = String::from_utf8(kitty(false).image(b"a", 1, 400, (0, 0), 200, false)).unwrap();
         assert!(s.contains("r=297,"));
         assert_eq!(s.matches('\u{10EEEE}').count(), 297);
     }

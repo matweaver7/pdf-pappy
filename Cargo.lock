@@ -736,6 +736,7 @@ dependencies = [
  "base64",
  "clap",
  "crossterm",
+ "libc",
  "lopdf",
  "lru",
  "notify",

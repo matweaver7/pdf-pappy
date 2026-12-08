@@ -25,9 +25,13 @@ pub fn detect_protocol(tmux: bool) -> Protocol {
         };
     }
     let var = |k: &str| std::env::var(k).unwrap_or_default();
+    let term_program = var("TERM_PROGRAM");
+    if term_program == "iTerm.app" && iterm_has_kitty(&var("TERM_PROGRAM_VERSION")) {
+        return Protocol::Kitty;
+    }
     protocol_for(
         &var("TERM"),
-        &var("TERM_PROGRAM"),
+        &term_program,
         std::env::var_os("KITTY_WINDOW_ID").is_some(),
     )
 }
@@ -44,9 +48,74 @@ pub fn protocol_for(term: &str, term_program: &str, kitty_window: bool) -> Proto
     }
 }
 
-/// `client_termname client_termtype` from tmux, e.g. `xterm-ghostty ghostty 1.2.0`.
+/// `client_termname client_termtype` from tmux, e.g. `xterm-ghostty ghostty 1.2.0`
+/// or `xterm-256color iTerm2 3.7.9`.
 pub fn protocol_for_client(s: &str) -> Protocol {
+    let mut words = s.split_whitespace();
+    if words.any(|w| w == "iTerm2") && words.next().is_some_and(iterm_has_kitty) {
+        return Protocol::Kitty;
+    }
     protocol_for(s, "", false)
+}
+
+/// iTerm2 speaks the kitty graphics protocol with Unicode placeholders from
+/// 3.7; 3.7.7 fixed placeholder rows >= 283, which tall images use.
+fn iterm_has_kitty(version: &str) -> bool {
+    // "3.7.9", "3.7.10beta3": leading digits of each dot-separated part.
+    let mut parts = version.trim().split('.').map(|p| {
+        let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().unwrap_or(0)
+    });
+    let v = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    v >= (3, 7, 7)
+}
+
+/// Whether replies from the outer terminal will reach this pane. tmux types
+/// whatever the terminal sends into the *active* pane of each attached
+/// client, so that holds only while this pane is every client's active pane.
+/// False if tmux can't be asked.
+pub fn replies_reach_pane() -> bool {
+    let _s = span!("tmux replies_reach_pane");
+    let Ok(pane) = std::env::var("TMUX_PANE") else {
+        return false;
+    };
+    let Ok(out) = Command::new("tmux")
+        .args(["list-clients", "-F", "#{pane_id}"])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && all_clients_on(&String::from_utf8_lossy(&out.stdout), &pane)
+}
+
+/// Whether any tmux client is attached (true if tmux can't be asked).
+pub fn any_client_attached() -> bool {
+    Command::new("tmux")
+        .args(["list-clients", "-F", "x"])
+        .output()
+        .map(|o| !o.status.success() || !o.stdout.is_empty())
+        .unwrap_or(true)
+}
+
+/// Whether we're on the far end of an ssh connection (outside tmux, where
+/// the environment describes this terminal session).
+pub fn over_ssh() -> bool {
+    std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some()
+}
+
+/// `list-clients -F '#{pane_id}'` output: true if there is at least one
+/// client and every one shows `pane`.
+pub fn all_clients_on(list: &str, pane: &str) -> bool {
+    let mut panes = list
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    panes.peek().is_some() && panes.all(|p| p == pane)
 }
 
 pub fn in_tmux() -> bool {
@@ -88,6 +157,7 @@ pub fn passthrough_warning() -> Option<&'static str> {
 /// Absolute (col, row) of this pane's top-left cell in the outer terminal.
 /// Queried fresh before every image so moved/swapped panes are handled.
 pub fn pane_origin() -> Option<(u16, u16)> {
+    let _s = span!("tmux pane_origin");
     let mut cmd = Command::new("tmux");
     cmd.args(["display", "-p"]);
     if let Ok(pane) = std::env::var("TMUX_PANE") {
@@ -154,6 +224,34 @@ mod tests {
             Protocol::Iterm
         );
         assert_eq!(protocol_for_client(""), Protocol::Iterm);
+        assert_eq!(
+            protocol_for_client("xterm-256color iTerm2 3.7.9\n"),
+            Protocol::Kitty
+        );
+        assert_eq!(
+            protocol_for_client("xterm-256color iTerm2 3.7.6\n"),
+            Protocol::Iterm
+        );
+    }
+
+    #[test]
+    fn iterm_versions() {
+        assert!(iterm_has_kitty("3.7.7"));
+        assert!(iterm_has_kitty("3.7.10beta3"));
+        assert!(iterm_has_kitty("3.8.0"));
+        assert!(iterm_has_kitty("4"));
+        assert!(!iterm_has_kitty("3.7.6"));
+        assert!(!iterm_has_kitty("3.5.0"));
+        assert!(!iterm_has_kitty(""));
+    }
+
+    #[test]
+    fn clients_on_pane() {
+        assert!(all_clients_on("%3\n", "%3"));
+        assert!(all_clients_on("%3\n%3\n", "%3"));
+        assert!(!all_clients_on("%3\n%1\n", "%3"));
+        assert!(!all_clients_on("%1\n", "%3"));
+        assert!(!all_clients_on("", "%3"));
     }
 
     #[test]

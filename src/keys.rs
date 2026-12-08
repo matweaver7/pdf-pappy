@@ -119,7 +119,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("Ctrl-L", "redraw"),
     ("Ctrl-Z", "suspend"),
     ("?", "this help"),
-    ("q, Esc", "quit"),
+    ("q, Esc, Ctrl-C", "quit (Ctrl-C works from anywhere)"),
     (
         "<count>",
         "prefix: 5J = forward 5 pages, 3j = 3 steps, 12G = page 12",

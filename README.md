@@ -15,7 +15,7 @@ A PDF viewer for iTerm2, kitty and Ghostty that also works inside tmux, with fli
 
 - A terminal with inline images, either:
   - iTerm2 ≥ 3.5 (older versions work with `--no-multipart`), or another terminal with iTerm2's protocol, such as WezTerm
-  - kitty ≥ 0.28 or Ghostty (kitty graphics protocol with Unicode placeholders)
+  - kitty ≥ 0.28, Ghostty, or iTerm2 ≥ 3.7.7 (kitty graphics protocol with Unicode placeholders; preferred, as it's smoother)
 
   pappy picks the protocol from the environment; override it with `--protocol iterm|kitty`.
 - Optional: tmux ≥ 3.3, to run pappy inside a tmux pane

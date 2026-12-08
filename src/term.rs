@@ -3,7 +3,9 @@
 use crate::view::Geometry;
 use crossterm::{QueueableCommand, cursor, event, style, terminal};
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -43,7 +45,7 @@ impl Guard {
         std::panic::set_hook(Box::new(move |info| {
             if QUIET_PANIC.with(|q| q.get()) {
                 // Caught by `catch_quietly`: keep the terminal as it is.
-                crate::log(format_args!("isolated panic: {info}"));
+                crate::trace!("isolated panic: {info}");
                 return;
             }
             restore();
@@ -56,6 +58,7 @@ impl Guard {
 
 fn enter_mode() -> io::Result<()> {
     terminal::enable_raw_mode()?;
+    keep_ctrl_c_signal();
     ACTIVE.store(true, Ordering::SeqCst);
     let mut out = io::stdout();
     out.queue(terminal::EnterAlternateScreen)?
@@ -64,6 +67,113 @@ fn enter_mode() -> io::Result<()> {
         .queue(event::EnableFocusChange)?
         .queue(terminal::Clear(terminal::ClearType::All))?;
     out.flush()
+}
+
+/// Raw mode turns Ctrl-C into an ordinary key, which only reaches us when the
+/// main loop gets round to reading it. Turn signal generation back on, so the
+/// kernel sends SIGINT to us *and* our `pdftoppm` children however busy we
+/// are, but disable every signal character except Ctrl-C (VINTR): Ctrl-Z and
+/// Ctrl-\ stay plain keys, and macOS's Ctrl-T status line can't print over the
+/// page. `disable_raw_mode` restores the saved termios, undoing all of this.
+fn keep_ctrl_c_signal() {
+    use std::os::fd::AsRawFd;
+    let Ok(tty) = std::fs::File::open("/dev/tty") else {
+        return; // Ctrl-C still works as a key (see App::on_event)
+    };
+    let fd = tty.as_raw_fd();
+    // SAFETY: plain termios calls on a valid fd with a zero-initialised struct.
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut t) != 0 {
+            return;
+        }
+        t.c_lflag |= libc::ISIG;
+        t.c_cc[libc::VQUIT] = libc::_POSIX_VDISABLE;
+        t.c_cc[libc::VSUSP] = libc::_POSIX_VDISABLE;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            t.c_cc[libc::VDSUSP] = libc::_POSIX_VDISABLE;
+            t.c_cc[libc::VSTATUS] = libc::_POSIX_VDISABLE;
+        }
+        libc::tcsetattr(fd, libc::TCSANOW, &t);
+    }
+}
+
+/// How long the main loop gets to notice `quit` and exit cleanly after
+/// SIGINT/SIGTERM/SIGHUP before the signal thread forces the exit.
+const QUIT_GRACE: Duration = Duration::from_millis(300);
+/// Upper bound on the forced exit's terminal restore (the terminal may not be
+/// reading).
+const RESTORE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Quit on SIGINT (Ctrl-C), SIGTERM or SIGHUP, no matter what the main thread
+/// is doing. The first signal sets `quit` for a clean exit; if we're still
+/// running `QUIT_GRACE` later, or on a second signal, the terminal is restored
+/// from this thread, `cleanup` runs, and the process exits with status 130.
+pub fn quit_on_signals(
+    quit: Arc<AtomicBool>,
+    cleanup: impl Fn() + Send + Sync + 'static,
+) -> io::Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    let cleanup: Arc<dyn Fn() + Send + Sync> = Arc::new(cleanup);
+    std::thread::spawn(move || {
+        for _ in signals.forever() {
+            if quit.swap(true, Ordering::SeqCst) {
+                force_exit(&*cleanup);
+            }
+            let cleanup = cleanup.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(QUIT_GRACE);
+                force_exit(&*cleanup);
+            });
+        }
+    });
+    Ok(())
+}
+
+fn force_exit(cleanup: &dyn Fn()) -> ! {
+    crate::trace!("forced exit");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        emergency_restore();
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(RESTORE_TIMEOUT);
+    cleanup();
+    crate::trace!("forced exit: restored, exiting");
+    // Not `process::exit`: that flushes stdout first, which needs the stdout
+    // lock the stuck main thread is holding, and would hang right here.
+    // SAFETY: `_exit` just ends the process.
+    unsafe { libc::_exit(130) }
+}
+
+/// Restore for a forced exit. Writes straight to fd 1 rather than through
+/// `io::stdout()`, whose lock the main thread may be holding, stuck mid-write.
+fn emergency_restore() {
+    use std::os::fd::FromRawFd;
+    if !ACTIVE.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    // ST first, to end any escape sequence (or tmux passthrough) the main
+    // thread left half-written; then free images, clear, and undo
+    // `enter_mode`: focus events, line wrap, alternate screen, cursor.
+    let mut bytes = b"\x1b\\".to_vec();
+    if let Some(t) = TEARDOWN.get() {
+        bytes.extend_from_slice(t);
+    }
+    bytes.extend_from_slice(b"\x1b[2J\x1b[?1004l\x1b[?7h\x1b[?1049l\x1b[?25h");
+    // SAFETY: fd 1 stays open for the life of the process; ManuallyDrop
+    // keeps the File from closing it.
+    let mut out = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(1) });
+    let _ = out.write_all(&bytes);
+    let _ = terminal::disable_raw_mode();
 }
 
 /// Ctrl-Z: restore the terminal, stop ourselves with SIGTSTP, and re-enter

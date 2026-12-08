@@ -149,7 +149,9 @@ impl Loader {
         } else {
             None
         };
-        std::thread::spawn(move || loader_thread(path, snaps, raster, initial, req_rx, out));
+        std::thread::Builder::new()
+            .name("loader".into())
+            .spawn(move || loader_thread(path, snaps, raster, initial, req_rx, out))?;
         Ok(Loader {
             req: req_tx,
             _debouncer: debouncer,
@@ -175,7 +177,7 @@ fn loader_thread(
         }
         let current = Fingerprint::of(&path);
         if !force && current == Some(last) {
-            crate::log(format_args!("watch: unchanged, skipping"));
+            crate::trace!("watch: unchanged, skipping");
             continue;
         }
         let mut last_err = String::new();
@@ -191,7 +193,7 @@ fn loader_thread(
                 }
             }
             while req.try_recv().is_ok() {}
-            crate::log(format_args!("load attempt (delay {delay})"));
+            crate::trace!("load attempt (delay {delay})");
             match snaps.load(&path, &*raster) {
                 Ok(doc) => {
                     last = doc.fingerprint;
@@ -235,7 +237,7 @@ fn watch_file(
     let mut debouncer = new_debouncer(
         Duration::from_millis(150),
         move |res: DebounceEventResult| {
-            crate::log(format_args!("watch: {res:?}"));
+            crate::trace!("watch: {res:?}");
             let hit = match res {
                 Ok(DebouncedEventBatch::Events(evs)) => evs
                     .iter()

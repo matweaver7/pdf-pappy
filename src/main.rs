@@ -1,3 +1,5 @@
+#[macro_use]
+mod debug;
 mod app;
 mod diacritics;
 mod env;
@@ -9,6 +11,7 @@ mod nav;
 mod outline;
 mod pdf;
 mod render;
+mod reply;
 mod term;
 mod view;
 mod watch;
@@ -55,6 +58,10 @@ struct Cli {
     /// Image protocol (detected from the terminal when omitted)
     #[arg(long, value_enum)]
     protocol: Option<graphics::Protocol>,
+    /// Send images through the terminal connection instead of as temp files
+    /// (kitty protocol; automatic over ssh or when the terminal can't read them)
+    #[arg(long)]
+    inline: bool,
 }
 
 fn parse_cell(s: &str) -> Result<(f64, f64), String> {
@@ -77,6 +84,8 @@ fn main() {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    debug::init();
+    trace!("args: {cli:?}");
     if !cli.file.is_file() {
         bail!("{}: no such file", cli.file.display());
     }
@@ -103,22 +112,26 @@ fn run() -> Result<()> {
         None
     };
 
-    // Quit flag set by SIGTERM/SIGINT/SIGHUP; checked by the main loop.
-    let quit = Arc::new(AtomicBool::new(false));
-    for sig in [
-        signal_hook::consts::SIGTERM,
-        signal_hook::consts::SIGINT,
-        signal_hook::consts::SIGHUP,
-    ] {
-        signal_hook::flag::register(sig, quit.clone())?;
-    }
-
     let raster: Arc<dyn pdf::Rasterizer> = Arc::new(pdf::Poppler::new()?);
     let snaps = Arc::new(watch::Snapshots::new()?);
-    let doc = snaps
-        .load(&cli.file, &*raster)
-        .with_context(|| format!("opening {}", cli.file.display()))
-        .inspect_err(|_| snaps.cleanup())?;
+
+    // Ctrl-C / SIGTERM / SIGHUP quit from anywhere, including a slow initial
+    // load: the main loop checks `quit`, and the signal thread forces the
+    // exit if it doesn't stop promptly.
+    let quit = Arc::new(AtomicBool::new(false));
+    {
+        let snaps = snaps.clone();
+        term::quit_on_signals(quit.clone(), move || {
+            snaps.cleanup();
+            graphics::remove_temp_files();
+        })?;
+    }
+    let doc = {
+        let _s = span!("initial load");
+        snaps.load(&cli.file, &*raster)
+    }
+    .with_context(|| format!("opening {}", cli.file.display()))
+    .inspect_err(|_| snaps.cleanup())?;
 
     let (doc_tx, doc_rx) = std::sync::mpsc::channel();
     let loader = watch::Loader::spawn(
@@ -142,6 +155,17 @@ fn run() -> Result<()> {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         encoder,
+        // Temp files need a kitty-protocol terminal that can see our /tmp.
+        // Inside tmux the client might be remote too; App falls back to
+        // inline if the terminal never reads the first file.
+        transport: if protocol == graphics::Protocol::Kitty
+            && !cli.inline
+            && (tmux || !env::over_ssh())
+        {
+            app::Transport::File
+        } else {
+            app::Transport::Inline
+        },
         cells: term::CellOverride {
             cell: cli.cell_size,
             hidpi: cli.hidpi,
@@ -162,21 +186,4 @@ fn run() -> Result<()> {
         eprintln!("pappy: {w}");
     }
     result
-}
-
-/// Opt-in debug log: `PAPPY_LOG=/tmp/pappy.log pappy file.pdf`.
-pub fn log(msg: std::fmt::Arguments) {
-    use std::io::Write;
-    if let Some(p) = std::env::var_os("PAPPY_LOG")
-        && let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-    {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() % 100_000)
-            .unwrap_or(0);
-        let _ = writeln!(f, "{t:>6} {msg}");
-    }
 }
