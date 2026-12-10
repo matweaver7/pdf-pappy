@@ -1150,11 +1150,17 @@ fn list_height(g: Geometry) -> usize {
     (g.image_rows() as usize).saturating_sub(1).max(1)
 }
 
-/// Hand a URL to macOS's `open` (default browser / mail client). No shell is
-/// involved; the caller has already checked the scheme.
+/// Hand a URL to the desktop's opener (`open` on macOS, `xdg-open` elsewhere)
+/// for the default browser / mail client. No shell is involved; the caller has
+/// already checked the scheme.
 fn open_uri(uri: &str) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
-    let mut child = Command::new("open")
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(opener)
         .arg(uri)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
