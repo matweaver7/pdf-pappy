@@ -1,6 +1,6 @@
 [package]
 name = "pdf-pappy"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Terminal PDF viewer for iTerm2, kitty and Ghostty inline images, built to work inside tmux"
 license = "GPL-3.0-or-later"
