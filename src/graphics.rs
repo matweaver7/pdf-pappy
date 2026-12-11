@@ -17,11 +17,24 @@ const BEL: u8 = 0x07;
 /// sequence small so tmux never has to buffer a multi-megabyte DCS string.
 pub const CHUNK: usize = 4096;
 
-/// The kitty image IDs pappy uses. Two, alternated, so a new frame is fully
-/// transmitted before the old one's placeholders are overwritten. They are
-/// sent as 256-colour indices, so must be < 256; kept above 15 so nothing
-/// rewrites them as basic ANSI colours along the way.
-pub const KITTY_IDS: [u32; 2] = [200, 201];
+/// Low bytes of the kitty image IDs pappy uses. Two, alternated, so a new
+/// frame is fully transmitted before the old one's placeholders are
+/// overwritten. The low byte is sent as a 256-colour index, so must be < 256;
+/// kept above 15 so nothing rewrites it as a basic ANSI colour along the way.
+const KITTY_LOW_IDS: [u32; 2] = [200, 201];
+
+/// This process's kitty image IDs.
+///
+/// Image IDs are per terminal, not per tmux pane, so several pappys in one
+/// kitty window would replace (and delete) each other's images if they all
+/// used the same IDs. Each process therefore puts its own most significant
+/// byte (1..=255, from the pid) above `KITTY_LOW_IDS`; placeholders carry it
+/// as a third diacritic (see `placeholders`), which tmux passes through as
+/// plain text. Two processes collide only if their pids agree mod 255.
+pub fn kitty_ids() -> [u32; 2] {
+    let msb = std::process::id() % 255 + 1;
+    KITTY_LOW_IDS.map(|low| msb << 24 | low)
+}
 
 /// U+10EEEE, the kitty image placeholder character.
 const PLACEHOLDER: char = '\u{10EEEE}';
@@ -50,7 +63,7 @@ impl Encoder {
 
     /// Encode `png` as an inline image occupying exactly `cols`×`rows` cells
     /// with its top-left at `at` (0-based col, row). `id` is one of
-    /// `KITTY_IDS` (ignored by iTerm2).
+    /// `kitty_ids()` (ignored by iTerm2).
     ///
     /// For iTerm2, `at` is in the coordinates of the terminal that
     /// *interprets* the image: the pane when not in tmux, the outer terminal
@@ -129,7 +142,10 @@ impl Encoder {
 
     /// Bytes to send on exit/suspend so no image data lingers in the terminal.
     pub fn teardown(&self) -> Vec<u8> {
-        KITTY_IDS.iter().flat_map(|&id| self.release(id)).collect()
+        kitty_ids()
+            .iter()
+            .flat_map(|&id| self.release(id))
+            .collect()
     }
 
     fn kitty_image(
@@ -254,23 +270,33 @@ pub fn remove_temp_files() {
 }
 
 /// Placeholder text for image `id`: one row of `cols` U+10EEEE per image row,
-/// coloured with `id`. The first cell of each row carries the row and column
-/// (0) diacritics; the rest inherit row, column+1 and id from their left
-/// neighbour, which keeps this to a few bytes per cell.
+/// coloured with the low byte of `id`. The first cell of each row carries the
+/// row and column (0) diacritics, plus a third for the id's most significant
+/// byte when it is non-zero; the rest inherit row, column+1 and id from their
+/// left neighbour, which keeps this to a few bytes per cell.
 fn placeholders(cols: u16, rows: u16, at: (u16, u16), id: u32) -> Vec<u8> {
-    let mut s = String::with_capacity(rows as usize * (cols as usize * 4 + 24));
+    let mut s = String::with_capacity(rows as usize * (cols as usize * 4 + 28));
     let col0 = char::from_u32(DIACRITICS[0]).expect("valid diacritic");
+    let low = id & 0xff;
+    let msb = (id >> 24) as usize;
+    debug_assert_eq!(
+        id & 0x00ff_ff00,
+        0,
+        "only the low and high bytes are encoded"
+    );
+    let msb = (msb != 0).then(|| char::from_u32(DIACRITICS[msb]).expect("valid diacritic"));
     let rest: String = std::iter::repeat_n(PLACEHOLDER, cols.saturating_sub(1) as usize).collect();
     for r in 0..rows {
         let row = char::from_u32(DIACRITICS[r as usize]).expect("valid diacritic");
         s.push_str(&format!(
-            "\x1b[{};{}H\x1b[38;5;{id}m",
+            "\x1b[{};{}H\x1b[38;5;{low}m",
             at.1 + r + 1,
             at.0 + 1
         ));
         s.push(PLACEHOLDER);
         s.push(row);
         s.push(col0);
+        s.extend(msb);
         s.push_str(&rest);
         s.push_str("\x1b[39m");
     }
@@ -308,7 +334,7 @@ mod tests {
             tmux: false,
             multipart: false,
         };
-        let out = e.image(b"abc", 10, 5, (2, 3), KITTY_IDS[0], false);
+        let out = e.image(b"abc", 10, 5, (2, 3), kitty_ids()[0], false);
         let s = String::from_utf8(out).unwrap();
         assert_eq!(
             s,
@@ -324,7 +350,7 @@ mod tests {
             multipart: true,
         };
         let png = vec![0u8; CHUNK * 2]; // b64 ≈ 2.67 chunks → 3 parts
-        let out = e.image(&png, 4, 2, (9, 0), KITTY_IDS[0], false);
+        let out = e.image(&png, 4, 2, (9, 0), kitty_ids()[0], false);
         let s = String::from_utf8(out).unwrap();
         assert_eq!(s.matches("\x1bPtmux;").count(), 1 + 3 + 1);
         assert_eq!(s.matches("FilePart=").count(), 3);
@@ -393,6 +419,28 @@ mod tests {
     }
 
     #[test]
+    fn kitty_high_byte_is_a_third_diacritic() {
+        let id = 7 << 24 | 200;
+        let out = kitty(false).image(b"abc", 2, 1, (0, 0), id, false);
+        let s = String::from_utf8(out).unwrap();
+        let p = '\u{10EEEE}';
+        let msb = char::from_u32(DIACRITICS[7]).unwrap();
+        assert!(s.starts_with(&format!("\x1b_Ga=T,U=1,f=100,i={id},")));
+        assert!(s.ends_with(&format!(
+            "\x1b[1;1H\x1b[38;5;200m{p}\u{305}\u{305}{msb}{p}\x1b[39m"
+        )));
+    }
+
+    #[test]
+    fn kitty_ids_are_per_process_and_alternate() {
+        let [a, b] = kitty_ids();
+        assert_ne!(a, b);
+        assert_eq!(a >> 24, b >> 24);
+        assert!((1..=255).contains(&(a >> 24)));
+        assert_eq!((a & 0xff, b & 0xff), (200, 201));
+    }
+
+    #[test]
     fn kitty_chunks_in_tmux() {
         let png = vec![0u8; CHUNK * 2]; // 3 chunks
         let s = String::from_utf8(kitty(true).image(&png, 2, 1, (0, 0), 201, true)).unwrap();
@@ -419,9 +467,10 @@ mod tests {
             kitty(true).release(201),
             b"\x1bPtmux;\x1b\x1b_Ga=d,d=I,i=201,q=2\x1b\x1b\\\x1b\\"
         );
+        let [a, b] = kitty_ids();
         assert_eq!(
-            kitty(false).teardown().len(),
-            2 * kitty(false).release(200).len()
+            kitty(false).teardown(),
+            [kitty(false).release(a), kitty(false).release(b)].concat()
         );
         let iterm = Encoder {
             protocol: Protocol::Iterm,

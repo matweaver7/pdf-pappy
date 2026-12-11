@@ -3,7 +3,7 @@
 //! Invariant: whatever is on screen stays there until its replacement is fully
 //! rendered. Nothing ever clears the image except a geometry change.
 
-use crate::graphics::{Encoder, KITTY_IDS};
+use crate::graphics::{Encoder, kitty_ids};
 use crate::hints::{self, HintMode, UriAction};
 use crate::jumps::Jumplist;
 use crate::keys::{Action, Edge, HELP, Key, Parser};
@@ -59,7 +59,7 @@ struct Pending {
 struct Shown {
     key: FrameKey,
     layout: Layout,
-    /// Which of `KITTY_IDS` the frame was sent as.
+    /// Which of `kitty_ids()` the frame was sent as.
     id: u32,
     /// A small grey preview frame, to be replaced by the full one.
     preview: bool,
@@ -837,11 +837,8 @@ impl App {
                 // Alternate kitty IDs so the old frame stays up until the new
                 // one's placeholders replace it, then free the old one.
                 let prev = self.shown.as_ref().map(|s| s.id);
-                let id = if prev == Some(KITTY_IDS[0]) {
-                    KITTY_IDS[1]
-                } else {
-                    KITTY_IDS[0]
-                };
+                let ids = kitty_ids();
+                let id = if prev == Some(ids[0]) { ids[1] } else { ids[0] };
                 let enc = self.cfg.encoder;
                 let (bytes, pending) = match &*frame {
                     Pixels::Raw(rgb) => {
